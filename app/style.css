@@ -89,7 +89,7 @@ b { font-weight: 600; }
 .btn.icon { width: 44px; height: 44px; min-height: 44px; padding: 0; border-radius: 50%; color: var(--on-surface); }
 .btn.icon.dim { color: var(--on-surface-v); }
 .btn.icon.accent { color: var(--primary); }
-.btn:not(:disabled):active { filter: brightness(1.2); }
+.btn:not(:disabled):active { opacity: .55; }
 .linkish { font-size: 12.5px; color: var(--on-surface-v); padding: 2px 0; }
 .linkish.accent { color: var(--primary); }
 
@@ -270,7 +270,6 @@ b { font-weight: 600; }
 .side-me { display: flex; align-items: center; gap: 12px; padding: 12px; border-radius: 16px; background: var(--sc); }
 .side nav { display: flex; flex-direction: column; gap: 4px; }
 .nav-item { display: flex; align-items: center; gap: 14px; padding: 12px 16px; border-radius: 24px; font-weight: 600; color: var(--on-surface-v); text-align: left; }
-.nav-item:hover { background: var(--sc-high); }
 .nav-item.active { background: var(--secondary-c); color: var(--on-secondary-c); }
 .side-foot { margin-top: auto; padding: 0 8px; display: flex; flex-direction: column; gap: 2px; align-items: flex-start; }
 .d-main { padding: 28px 36px 48px; max-width: 1280px; width: 100%; }
@@ -288,7 +287,6 @@ b { font-weight: 600; }
 .tile-day .others { padding: 4px 0; }
 .settings-grid { columns: 2 380px; column-gap: 24px; }
 .settings-grid .group { break-inside: avoid; margin-bottom: 16px; }
-.layout-d .day-card:hover, .layout-d .tile-day:hover, .layout-d .summary:hover { border-color: var(--outline); }
 
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
 
@@ -337,3 +335,62 @@ b { font-weight: 600; }
 .theme-swatch.on { border: 2px solid var(--primary); color: var(--primary); }
 .swatch { width: 40px; height: 40px; border-radius: 50%; border: 1px solid; display: flex; align-items: center; justify-content: center; }
 .swatch span { width: 22px; height: 22px; border-radius: 50%; }
+
+/* ======================================================================================
+   iPhone / WebKit first. Android has its own app; iPhones use this site, so Safari wins
+   every tie.
+   ====================================================================================== */
+
+/* Safari draws its own look on form controls unless told not to. */
+button, input:not([type="range"]):not([type="checkbox"]), select, textarea {
+  -webkit-appearance: none; appearance: none; border-radius: 0;
+}
+input:not([type="range"]) { background-clip: padding-box; box-shadow: none; }
+/* No callout menu or text selection when holding a button; taps fade like iOS. */
+button, [role="button"], .tab, .chip, .slot { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+[role="button"]:active, .chip:active, .slot:active, .strip-day:active, .theme-swatch:active { opacity: .6; }
+/* Hover only where there is a mouse (on iPhone it sticks after a tap). */
+@media (hover: hover) {
+  .nav-item:hover { background: var(--sc-high); }
+  .layout-d .day-card:hover, .layout-d .tile-day:hover, .layout-d .summary:hover { border-color: var(--outline); }
+}
+
+/* iOS-style switch */
+.switch { width: 51px; height: 31px; border-radius: 16px; border: 0; background: var(--sc-highest); transition: background .2s; }
+.switch span { top: 2px; left: 2px; width: 27px; height: 27px; background: #fff; box-shadow: 0 2px 4px rgba(0,0,0,.3); transition: transform .2s; }
+.switch.on { background: var(--primary); }
+.switch.on span { left: 2px; top: 2px; width: 27px; height: 27px; background: #fff; transform: translateX(20px); }
+
+/* iOS-style segmented control */
+.segmented { border: 0; border-radius: 10px; background: var(--sc-highest); padding: 2px; gap: 2px; }
+.seg { min-height: 36px; border: 0; border-radius: 8px; font-size: 14px; }
+.seg.on { background: var(--sc); color: var(--on-surface); box-shadow: 0 1px 4px rgba(0,0,0,.25); }
+
+/* iOS-style slider (WebKit) */
+input[type="range"].slider { -webkit-appearance: none; appearance: none; background: transparent; height: 32px; }
+input[type="range"].slider::-webkit-slider-runnable-track { height: 4px; border-radius: 2px; background: var(--primary); }
+input[type="range"].slider::-webkit-slider-thumb {
+  -webkit-appearance: none; width: 28px; height: 28px; margin-top: -12px; border-radius: 50%;
+  background: #fff; box-shadow: 0 1px 6px rgba(0,0,0,.35);
+}
+
+/* Bottom tab bar (phones) */
+.layout-m { padding-bottom: calc(env(safe-area-inset-bottom) + 58px); }
+.tabbar {
+  position: fixed; left: 0; right: 0; bottom: 0; z-index: 15; display: flex;
+  padding: 6px max(8px, env(safe-area-inset-right)) calc(env(safe-area-inset-bottom) + 4px) max(8px, env(safe-area-inset-left));
+  background: color-mix(in srgb, var(--bg) 86%, transparent);
+  -webkit-backdrop-filter: saturate(1.6) blur(20px); backdrop-filter: saturate(1.6) blur(20px);
+  border-top: .5px solid var(--outline-v);
+}
+.tab { position: relative; flex: 1; display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 4px 0; color: var(--on-surface-v); font-size: 10.5px; font-weight: 600; }
+.tab .ic { width: 26px; height: 26px; }
+.tab.on { color: var(--primary); }
+.tab .badge-count { top: 0; right: calc(50% - 22px); }
+@media (min-width: 900px) { .tabbar { display: none; } }
+
+/* Larger title on phones, like iOS */
+.layout-m .topbar .t-title-l { font-size: 26px; line-height: 32px; font-weight: 700; letter-spacing: -.3px; }
+.layout-m .topbar { padding-top: calc(env(safe-area-inset-top) + 10px); }
+/* Sheets clear the home indicator */
+.as-sheet .sheet { padding-bottom: calc(env(safe-area-inset-bottom) + 20px); }

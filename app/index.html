@@ -11,6 +11,15 @@
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="ScheduleZero">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <script>
+    // iPhone Home Screen app: white status-bar text is unreadable on light themes, so use the
+    // default (dark text) style for them. iOS reads this as the app opens.
+    try {
+      var s = ((JSON.parse(localStorage.getItem('sz.data.v1') || '{}').data || {}).settings) || {};
+      var light = ['daylight', 'lavender', 'rose', 'mint', 'slate'].indexOf(s.theme) >= 0 || (!s.theme && s.darkMode === false);
+      if (light) document.querySelector('meta[name=apple-mobile-web-app-status-bar-style]').setAttribute('content', 'default');
+    } catch (e) {}
+  </script>
   <meta name="format-detection" content="telephone=no">
   <link rel="manifest" href="/ScheduleZero/manifest.webmanifest">
   <link rel="icon" type="image/png" sizes="192x192" href="/ScheduleZero/icon-192.png">

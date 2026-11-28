@@ -137,7 +137,7 @@ def run_flow(page, n):
     page.wait_for_selector(".status.yes", timeout=40000)  # live update, no reload
     shot(page, f"{n}-04d-carpool-confirmed")
     page.keyboard.press("Escape")
-    page.click("[data-act=nav][data-arg=inbox]" if n == "iphone" else "[data-act=side][data-arg=inbox]")
+    page.click("[data-act=side][data-arg=inbox]")
     page.wait_for_selector(".msg.unread", timeout=10000)
     shot(page, f"{n}-04e-inbox")
     page.click(".msg.unread [data-act=inbox-read]")
@@ -146,12 +146,12 @@ def run_flow(page, n):
     if any(m["read"] == 0 and m["title"] == "Samuel will drive you to work" for m in st["inbox"]):
         raise SystemExit(f"{n}: mark as read didn't reach the server")
     print(n, "carpool request, answer and mark-as-read all synced")
-    page.click("[data-act=back]" if n == "iphone" else "[data-act=side][data-arg=home]")
+    page.click("[data-act=side][data-arg=home]")
     page.wait_for_selector(".hero", timeout=5000)
     page.click(".hero [data-act=compare]") if page.locator(".hero [data-act=compare]").count() else None
     shot(page, f"{n}-05-compare")
     page.keyboard.press("Escape")
-    page.click("[data-act=nav][data-arg^='week:']" if n == "iphone" else "[data-act=side][data-arg^='week:']")
+    page.click("[data-act=side][data-arg^='week:']")
     page.wait_for_timeout(300)
     shot(page, f"{n}-06-week")
     if n == "iphone":
@@ -168,8 +168,8 @@ def run_flow(page, n):
     page.click("[data-act=ed-save]")
     page.wait_for_timeout(800)
     shot(page, f"{n}-10-week-after-edit")
-    page.click("[data-act=back]" if n == "iphone" else "[data-act=side][data-arg=home]")
-    page.click("[data-act=nav][data-arg=settings]" if n == "iphone" else "[data-act=side][data-arg=settings]")
+    page.click("[data-act=side][data-arg=home]")
+    page.click("[data-act=side][data-arg=settings]")
     page.wait_for_timeout(300)
     shot(page, f"{n}-11-settings")
     if n == "iphone":
@@ -184,7 +184,7 @@ def run_flow(page, n):
         raise SystemExit(f"{n}: theme didn't reach the account: {prefs}")
     print(n, "theme saved to the account")
     shot(page, f"{n}-13-settings-light")
-    page.click("[data-act=back]" if n == "iphone" else "[data-act=side][data-arg=home]")
+    page.click("[data-act=side][data-arg=home]")
     page.wait_for_timeout(300)
     shot(page, f"{n}-14-home-light")
     # The edit made above must have reached the server.

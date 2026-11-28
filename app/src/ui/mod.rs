@@ -270,7 +270,7 @@ fn render(a: &App, now: LocalTime) -> String {
     if desktop {
         format!(r#"<div class="layout-d" data-key="d">{}<main class="d-main">{screen}</main></div>{overlays}"#, sidebar(a, now))
     } else {
-        format!(r#"<div class="layout-m" data-key="m">{screen}</div>{overlays}"#)
+        format!(r#"<div class="layout-m" data-key="m">{screen}</div>{}{overlays}"#, tab_bar(a, now))
     }
 }
 
@@ -295,6 +295,28 @@ fn sidebar(a: &App, now: LocalTime) -> String {
         item(route == Route::Inbox, "inbox", &match a.repo.data.unread_count() { 0 => "Inbox".to_string(), n => format!("Inbox <span class=\"badge-count inline\">{n}</span>") }, "inbox"),
         item(route == Route::Settings, "settings", "Settings", "settings"),
         if a.status.connection == Connection::Online { "Live" } else { "" },
+    )
+}
+
+/// Phone navigation, iPhone style: a tab bar along the bottom, within thumb reach.
+fn tab_bar(a: &App, now: LocalTime) -> String {
+    let route = a.ui.route();
+    let week = a.repo.data.active_work_date(now).week_start();
+    let unread = a.repo.data.unread_count();
+    let tab = |active: bool, ic: &str, label: &str, arg: &str, badge: usize| {
+        format!(
+            r#"<button class="tab{}" data-act="side" data-arg="{arg}" aria-label="{label}">{}{}<span>{label}</span></button>"#,
+            if active { " on" } else { "" },
+            icon(ic),
+            if badge > 0 { format!(r#"<span class="badge-count">{}</span>"#, badge.min(99)) } else { String::new() }
+        )
+    };
+    format!(
+        r#"<nav class="tabbar">{}{}{}{}</nav>"#,
+        tab(route == Route::Home, "home", "Today", "home", 0),
+        tab(matches!(route, Route::Week(_)), "week", "Week", &format!("week:{}", week.0), 0),
+        tab(route == Route::Inbox, "inbox", "Inbox", "inbox", unread),
+        tab(route == Route::Settings, "settings", "Settings", "settings", 0)
     )
 }
 

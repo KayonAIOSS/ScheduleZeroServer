@@ -82,15 +82,10 @@ pub fn home(a: &App, now: LocalTime) -> String {
         fmt::full_date(today),
         sync_status(&a.status)
     );
-    let actions = format!(
-        "{}{}{}",
-        inbox_btn(data, "nav"),
-        icon_btn("week", "Week schedule", "nav", &format!("week:{}", this_week.0), false),
-        icon_btn("settings", "Settings", "nav", "settings", false)
-    );
+    // Phones navigate with the bottom tab bar (Today / Week / Inbox / Settings).
     format!(
         r#"{}<div class="content">{hero}{banners}{summary}{}{upcoming}{plan_next}</div>"#,
-        top_bar(&title, false, &actions),
+        top_bar(&title, false, ""),
         section("Coming up")
     )
 }
@@ -340,7 +335,7 @@ pub fn week(a: &App, now: LocalTime, week: Day) -> String {
     };
     format!(
         r#"{}{menu}<div class="content">{nav}{}{empty}{}{days}{help}</div>"#,
-        top_bar(r#"<span class="t-title-l">Week schedule</span>"#, true, &icon_btn("more", "More", "menu", "", false)),
+        top_bar(r#"<span class="t-title-l">Week</span>"#, false, &icon_btn("more", "More", "menu", "", false)),
         week_stats(data, week),
         section("Monday – Sunday")
     )
@@ -635,7 +630,7 @@ pub fn settings(a: &App, now: LocalTime) -> String {
     }
     format!(
         r#"{}<div class="content">{all}{footer}</div>"#,
-        top_bar(r#"<span class="t-title-l">Settings</span>"#, true, "")
+        top_bar(r#"<span class="t-title-l">Settings</span>"#, false, "")
     )
 }
 
@@ -725,7 +720,7 @@ pub fn inbox(a: &App) -> String {
     }
     format!(
         r#"{}<div class="content">{list}</div>"#,
-        top_bar(r#"<span class="t-title-l">Inbox</span>"#, true, &all)
+        top_bar(r#"<span class="t-title-l">Inbox</span>"#, false, &all)
     )
 }
 
