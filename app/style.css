@@ -379,9 +379,9 @@ input[type="range"].slider::-webkit-slider-thumb {
 .tabbar {
   position: fixed; left: 0; right: 0; bottom: 0; z-index: 15; display: flex;
   padding: 6px max(8px, env(safe-area-inset-right)) calc(env(safe-area-inset-bottom) + 4px) max(8px, env(safe-area-inset-left));
-  background: color-mix(in srgb, var(--bg) 86%, transparent);
+  background: color-mix(in srgb, var(--sc-low) 97%, transparent);
   -webkit-backdrop-filter: saturate(1.6) blur(20px); backdrop-filter: saturate(1.6) blur(20px);
-  border-top: .5px solid var(--outline-v);
+  border-top: 1px solid var(--outline-v);
 }
 .tab { position: relative; flex: 1; display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 4px 0; color: var(--on-surface-v); font-size: 10.5px; font-weight: 600; }
 .tab .ic { width: 26px; height: 26px; }
