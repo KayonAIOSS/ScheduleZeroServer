@@ -1,4 +1,4 @@
-# ScheduleZero Web
+# ScheduleZero Server
 
 *Schedule zero vibe coded work application, web version.*
 
@@ -21,24 +21,16 @@ Installing: [INSTALL.md](INSTALL.md).
 
 | Folder | What |
 |---|---|
-| `app/` | The web app. `src/` Rust: `time` (dates, Android's `Fmt`), `model`, `store` (local data + unsent-edit queue), `sync` (long-poll, password flow), `push` (reminders), `ui/` (screens as HTML), `dom` (rendering), `actions` (taps). `static/` service worker, small JS glue, icons, manifest. `style.css` uses the Android colours. |
-| `server/` | The sync server (Python standard library). Same file as `ScheduleZero/server` next to the Android app. It serves the web app when a `web/` folder is present, and sends web pushes. |
+| `server/` | The sync server (`schedulezero_server.py`, Python standard library only), its tests, `PROTOCOL.md`, and the debian install (`install.sh`, `schedulezero.service`). |
 | `truenas/` | `schedulezero.yaml`: paste into TrueNAS → Apps → Install via YAML. |
-| `ci/` | End-to-end check: drives the app in WebKit (iPhone) and Chromium (desktop) against the real server and saves screenshots. |
-| `Dockerfile` | Builds the app with Trunk, then a small Python image with app + server. |
+| `Dockerfile` | Builds the web app from [ScheduleZeroClient](https://github.com/KayonAIOSS/ScheduleZeroClient) (checked out into `client/`) and puts it next to the server. |
+
+The apps (Android and web) live in **ScheduleZeroClient**.
 
 ## Building
 
-GitHub Actions (`.github/workflows/build.yml`) does everything on each push to `main`:
-
-1. Server tests (`server/test_server.py`), Rust unit tests (`cargo test` in `app/`).
-2. `trunk build --release`, which produces `app/dist`.
-3. `ci/screenshots.py`, which signs in, edits a day and checks the edit reached the server. Screenshots
-   and logs go to the public **ci-output** branch.
-4. Builds and pushes `ghcr.io/kayonaioss/schedulezeroweb:latest`.
-
-Locally: `cd app && trunk serve` (needs Rust with the `wasm32-unknown-unknown` target and Trunk), or
-`python3 server/schedulezero_server.py --web app/dist` after a build.
+`.github/workflows/build.yml` runs the server tests and builds `ghcr.io/kayonaioss/schedulezeroweb`
+on every push, on demand, and every 30 minutes, but only rebuilds when the server or client code changed.
 
 ## Keeping Android and web in step
 

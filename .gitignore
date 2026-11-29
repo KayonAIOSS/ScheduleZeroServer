@@ -1,7 +1,4 @@
-app/target/
-app/dist/
-shots/
-out/
+client/
 __pycache__/
 data/
 .DS_Store

@@ -1,6 +1,5 @@
 .git
-app/target
-app/dist
-shots
-out
-ci
+client/.git
+client/android
+client/web/target
+client/web/dist

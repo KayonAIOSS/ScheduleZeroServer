@@ -1,0 +1,25 @@
+[Unit]
+Description=ScheduleZero sync server
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=schedulezero
+Environment=SZ_PORT=8787
+Environment=SZ_DATA=/var/lib/schedulezero
+# Accept https://debian-server.<tailnet>.ts.net/ScheduleZero/... as well as plain paths.
+Environment=SZ_BASE_PATH=/ScheduleZero
+# SZ_PEERS / SZ_PEER_KEY for server-to-server sync live here (created by install.sh):
+EnvironmentFile=-/etc/schedulezero.env
+ExecStart=/usr/bin/python3 /opt/schedulezero/schedulezero_server.py
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/schedulezero
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

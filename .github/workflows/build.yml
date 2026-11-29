@@ -1,88 +1,57 @@
 name: build
 
+# Tests the server, then builds the Docker image (server + web app from the client repo).
+# Runs on every push here, on demand, and every 30 minutes to pick up client changes: the image
+# is only rebuilt when the server or client code actually changed.
 on:
   push:
     branches: [main]
-    tags: ["v*"]
-  pull_request:
   workflow_dispatch:
+  schedule:
+    - cron: "*/30 * * * *"
 
 permissions:
-  contents: write   # ci-output branch
-  packages: write   # ghcr.io image
+  contents: read
+  packages: write
 
 concurrency:
-  group: build-${{ github.ref }}
-  cancel-in-progress: true
+  group: build
+  cancel-in-progress: false
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: KayonAIOSS/ScheduleZeroClient
+          path: client
 
       - name: Server tests
         run: python3 server/test_server.py
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: app
-
-      - name: Unit tests (native)
-        working-directory: app
-        run: cargo test 2>&1 | tee ../cargo-test.log
-
-      - name: Build web app
-        working-directory: app
+      - name: Already built for this server + client?
+        id: tag
         run: |
-          curl -fsSL https://github.com/trunk-rs/trunk/releases/latest/download/trunk-x86_64-unknown-linux-gnu.tar.gz | tar -xz -C /usr/local/bin
-          trunk --version
-          trunk build --release --public-url /ScheduleZero/ 2>&1 | tee ../trunk.log
-          ls -la dist
+          TAG="s$(git rev-parse --short=7 HEAD)-c$(git -C client rev-parse --short=7 HEAD)"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          if docker manifest inspect ghcr.io/kayonaioss/schedulezeroweb:$TAG > /dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"; echo "Image $TAG already exists, nothing to do."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
 
-      - name: Screenshots (iPhone WebKit + desktop Chromium)
-        run: |
-          pip install --quiet playwright
-          python3 -m playwright install --with-deps webkit chromium > /dev/null
-          python3 ci/screenshots.py app/dist shots
-
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: web-dist
-          path: app/dist
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: screenshots
-          path: shots
-
-      - name: Publish screenshots and logs to the ci-output branch
-        if: always() && github.event_name != 'pull_request'
-        run: |
-          mkdir -p out && cp -r shots out/ 2>/dev/null || true
-          cp cargo-test.log trunk.log out/ 2>/dev/null || true
-          echo "${{ github.sha }} ${{ job.status }}" > out/RESULT.txt
-          cd out
-          git init -q -b ci-output
-          git config user.name "ci"; git config user.email "ci@users.noreply.github.com"
-          git add -A && git commit -qm "CI output for ${{ github.sha }}"
-          git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" ci-output
-
-      - name: Container image
-        if: github.event_name != 'pull_request'
+      - if: steps.tag.outputs.exists == 'false'
         uses: docker/setup-buildx-action@v3
-      - if: github.event_name != 'pull_request'
+      - if: steps.tag.outputs.exists == 'false'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
       - name: Build and push ghcr.io/kayonaioss/schedulezeroweb
-        if: github.event_name != 'pull_request'
+        if: steps.tag.outputs.exists == 'false'
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -90,6 +59,6 @@ jobs:
           platforms: linux/amd64
           tags: |
             ghcr.io/kayonaioss/schedulezeroweb:latest
-            ghcr.io/kayonaioss/schedulezeroweb:${{ github.ref_type == 'tag' && github.ref_name || format('sha-{0}', github.sha) }}
+            ghcr.io/kayonaioss/schedulezeroweb:${{ steps.tag.outputs.tag }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
