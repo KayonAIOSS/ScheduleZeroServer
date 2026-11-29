@@ -766,7 +766,8 @@ class Store:
         if not os.path.isfile(path) and self.known_pw.get(person) is not None and person in self.users:
             # The file was deleted by hand: treat it as a reset so the other server follows
             # instead of handing the old password back.
-            self._write_pw(person, {"hash": None, "changed": now_ms(), "tokens": []})
+            # Always newer than the deleted password, even within the same millisecond.
+            self._write_pw(person, {"hash": None, "changed": max(now_ms(), int(self.known_pw[person] or 0) + 1), "tokens": []})
         rec = read_json(path, None)
         if isinstance(rec, dict) and "changed" not in rec:
             rec["changed"] = int(rec.get("created", 0) or 0)
@@ -796,7 +797,8 @@ class Store:
     def reset_password(self, person: str) -> None:
         """Forgets the password (and signs out every device); the person creates a new one."""
         with self.cond:
-            self._write_pw(person, {"hash": None, "changed": now_ms(), "tokens": []})
+            cur = self._pw(person) or {}
+            self._write_pw(person, {"hash": None, "changed": max(now_ms(), int(cur.get("changed", 0) or 0) + 1), "tokens": []})
 
     def login(self, person: str, password: str):
         with self.cond:

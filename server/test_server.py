@@ -622,9 +622,8 @@ class AccountTests(unittest.TestCase):
         a, b = TStore(self.dirs[0]), TStore(self.dirs[1])
         a.set_password("cat", "first")
         b.merge_passwords(a.snapshot()["passwords"])
-        os.remove(os.path.join(a.pw_dir, "cat.json"))  # by hand, on the server
+        os.remove(os.path.join(a.pw_dir, "cat.json"))  # by hand, on the server (even in the same millisecond)
         self.assertFalse(a.has_password("cat"))
-        time.sleep(0.01)
         b.merge_passwords(a.snapshot()["passwords"])
         self.assertFalse(b.has_password("cat"))  # the other server didn't bring it back
         a.merge_passwords(b.snapshot()["passwords"])
