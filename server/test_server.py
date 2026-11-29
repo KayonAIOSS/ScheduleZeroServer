@@ -20,6 +20,19 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import schedulezero_server as sz  # noqa: E402
 
 
+def make_users(store, ids=("ann", "ben", "cat")):
+    for i, u in enumerate(ids):
+        store.users[u] = {"name": u.capitalize(), "color": "#FF0000", "accent": "#FF0000", "created": i, "updated": 1}
+        store.people.setdefault(u, {})
+
+
+def TStore(d):
+    """A store that already has the three test users."""
+    st = sz.Store(d)
+    make_users(st)
+    return st
+
+
 def unb64(s: str) -> bytes:
     return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
 
@@ -69,7 +82,7 @@ class ServerTests(unittest.TestCase):
         with open(os.path.join(cls.tmp, "secret.txt"), "w") as f:
             f.write("nope")
         sz.BASE_PATH = "/ScheduleZero"
-        cls.store = sz.Store(os.path.join(cls.tmp, "data"))
+        cls.store = TStore(os.path.join(cls.tmp, "data"))
         cls.push = sz.PushStore(cls.store.dir, cls.store)
         cls.store.on_new_message = cls.push.notify_message
         static = sz.StaticFiles(web)
@@ -96,7 +109,7 @@ class ServerTests(unittest.TestCase):
         except HTTPError as e:
             return e.code, e.read(), e.headers
 
-    def token(self, person="kawaii"):
+    def token(self, person="cat"):
         st, raw, _ = self.req("GET", "/api/auth/status?person=" + person)
         has = json.loads(raw)["hasPassword"]
         st, raw, _ = self.req("POST", "/api/auth/login" if has else "/api/auth/setup",
@@ -130,17 +143,17 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(p["version"], sz.VERSION)
 
     def test_schedule_roundtrip(self):
-        t = self.token("samuel")
+        t = self.token("ann")
         day = date.today().isoformat()
         st, raw, _ = self.req("POST", "/api/schedule", {"days": {day: {"type": "work", "start": 960, "end": 1440, "updated": 5}}}, t)
         self.assertEqual(json.loads(raw)["applied"], 1)
         st, raw, _ = self.req("GET", "/api/state?since=-1&wait=0", token=t)
-        self.assertEqual(json.loads(raw)["people"]["samuel"][day]["start"], 960)
+        self.assertEqual(json.loads(raw)["people"]["ann"][day]["start"], 960)
 
     def test_later_edit_wins_even_if_older_one_uploads_last(self):
         """Phone A edits offline at 10:00; phone B edits the same day online at 10:05;
         A reconnects at 10:10 and uploads. B's later edit must stay."""
-        t = self.token("autism")
+        t = self.token("ben")
         day = (date.today() + timedelta(days=3)).isoformat()
         now = sz.now_ms()
         a_edit = {"type": "off", "updated": now - 10 * 60_000}
@@ -151,22 +164,22 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(json.loads(raw)["applied"], 0)
         self.assertIn("serverTime", json.loads(raw))
         st, raw, _ = self.req("GET", "/api/state?since=-1&wait=0", token=t)
-        self.assertEqual(json.loads(raw)["people"]["autism"][day]["start"], 1000)
+        self.assertEqual(json.loads(raw)["people"]["ben"][day]["start"], 1000)
 
     def test_device_clock_in_future_is_clamped(self):
-        t = self.token("autism")
+        t = self.token("ben")
         day = (date.today() + timedelta(days=4)).isoformat()
         future = sz.now_ms() + 24 * 3600 * 1000  # phone clock a day ahead
         self.req("POST", "/api/schedule", {"days": {day: {"type": "off", "updated": future}}}, t)
         st, raw, _ = self.req("GET", "/api/state?since=-1&wait=0", token=t)
-        self.assertLessEqual(json.loads(raw)["people"]["autism"][day]["updated"], sz.now_ms())
+        self.assertLessEqual(json.loads(raw)["people"]["ben"][day]["updated"], sz.now_ms())
         # So a normal edit made a minute later still wins.
         later = {"type": "work", "start": 900, "end": 1300, "updated": sz.now_ms() + 1000}
         st, raw, _ = self.req("POST", "/api/schedule", {"days": {day: later}}, t)
         self.assertEqual(json.loads(raw)["applied"], 1)
 
     def test_push_flow(self):
-        t = self.token("kawaii")
+        t = self.token("cat")
         st, raw, _ = self.req("GET", "/api/push/key")
         self.assertEqual(len(unb64(json.loads(raw)["publicKey"])), 65)
         sub = {"endpoint": "https://push.example.invalid/abc", "keys": {"p256dh": "x", "auth": "y"}}
@@ -271,66 +284,66 @@ class ServerTests(unittest.TestCase):
         return json.loads(raw)
 
     def test_carpool_request_answer_cancel_and_inbox(self):
-        kawaii, samuel, autism = self.token("kawaii"), self.token("samuel"), self.token("autism")
+        cat, ann, ben = self.token("cat"), self.token("ann"), self.token("ben")
         day = (date.today() + timedelta(days=2)).isoformat()
-        self.req("POST", "/api/schedule", {"days": {day: {"type": "work", "start": 960, "end": 1440, "updated": 1}}}, kawaii)
-        st, r = self.carpool(kawaii, action="create", kind="request", day=day, dir="to", to=["samuel", "autism"], note="pls")
+        self.req("POST", "/api/schedule", {"days": {day: {"type": "work", "start": 960, "end": 1440, "updated": 1}}}, cat)
+        st, r = self.carpool(cat, action="create", kind="request", day=day, dir="to", to=["ann", "ben"], note="pls")
         self.assertEqual(st, 200)
         cid = r["carpool"]["id"]
-        self.assertEqual(r["carpool"]["to"], ["autism", "samuel"])
+        self.assertEqual(r["carpool"]["to"], ["ann", "ben"])
         # Both got a message; it names the start time.
-        s_inbox = [m for m in self.inbox(samuel)["inbox"] if m["carpool"] == cid]
+        s_inbox = [m for m in self.inbox(ann)["inbox"] if m["carpool"] == cid]
         self.assertEqual(len(s_inbox), 1)
-        self.assertEqual(s_inbox[0]["title"], "Kawaii asks for a ride to work")
+        self.assertEqual(s_inbox[0]["title"], "Cat asks for a ride to work")
         self.assertIn("starts 4:00 PM", s_inbox[0]["body"])
         self.assertEqual(s_inbox[0]["read"], 0)
-        self.assertTrue(any(m["carpool"] == cid for m in self.inbox(autism)["inbox"]))
-        self.assertFalse(any(m["carpool"] == cid for m in self.inbox(kawaii)["inbox"]))
+        self.assertTrue(any(m["carpool"] == cid for m in self.inbox(ben)["inbox"]))
+        self.assertFalse(any(m["carpool"] == cid for m in self.inbox(cat)["inbox"]))
         # Everyone sees the carpool itself.
-        self.assertTrue(any(c["id"] == cid for c in self.inbox(autism)["carpools"]))
+        self.assertTrue(any(c["id"] == cid for c in self.inbox(ben)["carpools"]))
 
         # Only recipients can answer; answering notifies the sender.
-        self.assertEqual(self.carpool(kawaii, action="respond", id=cid, answer="yes")[0], 400)
-        st, r = self.carpool(samuel, action="respond", id=cid, answer="yes")
-        self.assertEqual(r["carpool"]["responses"]["samuel"]["answer"], "yes")
-        k_msgs = [m for m in self.inbox(kawaii)["inbox"] if m["carpool"] == cid]
-        self.assertEqual(k_msgs[0]["title"], "Samuel will drive you to work")
+        self.assertEqual(self.carpool(cat, action="respond", id=cid, answer="yes")[0], 400)
+        st, r = self.carpool(ann, action="respond", id=cid, answer="yes")
+        self.assertEqual(r["carpool"]["responses"]["ann"]["answer"], "yes")
+        k_msgs = [m for m in self.inbox(cat)["inbox"] if m["carpool"] == cid]
+        self.assertEqual(k_msgs[0]["title"], "Ann will drive you to work")
 
         # Mark as read: one message, then all.
-        st, raw, _ = self.req("POST", "/api/inbox/read", {"ids": [s_inbox[0]["id"]]}, samuel)
+        st, raw, _ = self.req("POST", "/api/inbox/read", {"ids": [s_inbox[0]["id"]]}, ann)
         self.assertEqual(json.loads(raw)["marked"], 1)
-        self.assertTrue(all(m["read"] for m in self.inbox(samuel)["inbox"] if m["carpool"] == cid))
-        self.req("POST", "/api/inbox/read", {"all": True}, kawaii)
-        self.assertTrue(all(m["read"] for m in self.inbox(kawaii)["inbox"]))
+        self.assertTrue(all(m["read"] for m in self.inbox(ann)["inbox"] if m["carpool"] == cid))
+        self.req("POST", "/api/inbox/read", {"all": True}, cat)
+        self.assertTrue(all(m["read"] for m in self.inbox(cat)["inbox"]))
 
         # Only the sender can cancel; recipients get told.
-        self.assertEqual(self.carpool(samuel, action="cancel", id=cid)[0], 400)
-        st, r = self.carpool(kawaii, action="cancel", id=cid)
+        self.assertEqual(self.carpool(ann, action="cancel", id=cid)[0], 400)
+        st, r = self.carpool(cat, action="cancel", id=cid)
         self.assertTrue(r["carpool"]["cancelled"])
-        titles = [m["title"] for m in self.inbox(autism)["inbox"] if m["carpool"] == cid]
-        self.assertIn("Kawaii cancelled the carpool to work", titles)
-        self.assertEqual(self.carpool(autism, action="respond", id=cid, answer="yes")[0], 400)
+        titles = [m["title"] for m in self.inbox(ben)["inbox"] if m["carpool"] == cid]
+        self.assertIn("Cat cancelled the carpool to work", titles)
+        self.assertEqual(self.carpool(ben, action="respond", id=cid, answer="yes")[0], 400)
 
     def test_carpool_validation(self):
-        kawaii = self.token("kawaii")
+        cat = self.token("cat")
         day = date.today().isoformat()
-        for bad in [dict(kind="x", dir="to", to=["samuel"]), dict(kind="offer", dir="up", to=["samuel"]),
-                    dict(kind="offer", dir="to", to=[]), dict(kind="offer", dir="to", to=["kawaii"])]:
-            self.assertEqual(self.carpool(kawaii, action="create", day=day, **bad)[0], 400, bad)
-        st, r = self.carpool(kawaii, action="create", kind="offer", day=day, dir="from", to=["samuel"])
+        for bad in [dict(kind="x", dir="to", to=["ann"]), dict(kind="offer", dir="up", to=["ann"]),
+                    dict(kind="offer", dir="to", to=[]), dict(kind="offer", dir="to", to=["cat"])]:
+            self.assertEqual(self.carpool(cat, action="create", day=day, **bad)[0], 400, bad)
+        st, r = self.carpool(cat, action="create", kind="offer", day=day, dir="from", to=["ann"])
         self.assertEqual(st, 200)
-        samuel = self.token("samuel")
-        msg = [m for m in self.inbox(samuel)["inbox"] if m["carpool"] == r["carpool"]["id"]][0]
-        self.assertEqual(msg["title"], "Kawaii can drive you home from work")
+        ann = self.token("ann")
+        msg = [m for m in self.inbox(ann)["inbox"] if m["carpool"] == r["carpool"]["id"]][0]
+        self.assertEqual(msg["title"], "Cat can drive you home from work")
 
     def test_new_message_is_pushed_with_mark_as_read(self):
-        samuel = self.token("samuel")
-        sub = {"endpoint": "https://push.example.invalid/samuel", "keys": {}}
-        st, raw, _ = self.req("POST", "/api/push/subscribe", {"deviceId": "dev-s", "subscription": sub}, samuel)
+        ann = self.token("ann")
+        sub = {"endpoint": "https://push.example.invalid/ann", "keys": {}}
+        st, raw, _ = self.req("POST", "/api/push/subscribe", {"deviceId": "dev-s", "subscription": sub}, ann)
         key = json.loads(raw)["key"]
         self.push.due(sz.now_ms())  # flush anything earlier
-        kawaii = self.token("kawaii")
-        st, r = self.carpool(kawaii, action="create", kind="offer", day=date.today().isoformat(), dir="to", to=["samuel"])
+        cat = self.token("cat")
+        st, r = self.carpool(cat, action="create", kind="offer", day=date.today().isoformat(), dir="to", to=["ann"])
         due = self.push.due(sz.now_ms())
         self.assertIn(("dev-s", sub["endpoint"]), due)
         st, raw, _ = self.req("GET", "/api/push/inbox?device=dev-s&key=" + key)
@@ -338,10 +351,10 @@ class ServerTests(unittest.TestCase):
         self.assertTrue(n["message"])
         st, raw, _ = self.req("POST", "/api/push/read", {"deviceId": "dev-s", "key": key, "id": n["message"]})
         self.assertEqual(st, 200)
-        self.assertTrue(all(m["read"] for m in self.inbox(samuel)["inbox"] if m["id"] == n["message"]))
+        self.assertTrue(all(m["read"] for m in self.inbox(ann)["inbox"] if m["id"] == n["message"]))
         # Carpool notifications switched off for that browser: no push.
-        self.req("POST", "/api/push/schedule", {"deviceId": "dev-s", "items": [], "messages": False}, samuel)
-        self.carpool(kawaii, action="create", kind="offer", day=date.today().isoformat(), dir="from", to=["samuel"])
+        self.req("POST", "/api/push/schedule", {"deviceId": "dev-s", "items": [], "messages": False}, ann)
+        self.carpool(cat, action="create", kind="offer", day=date.today().isoformat(), dir="from", to=["ann"])
         self.assertNotIn(("dev-s", sub["endpoint"]), self.push.due(sz.now_ms()))
 
 
@@ -349,13 +362,13 @@ class PeerMergeTests(unittest.TestCase):
     def test_servers_keep_the_most_recent_edit_whichever_side_has_it(self):
         a_dir, b_dir = tempfile.mkdtemp(), tempfile.mkdtemp()
         try:
-            a, b = sz.Store(a_dir), sz.Store(b_dir)
+            a, b = TStore(a_dir), TStore(b_dir)
             d1 = (date.today() + timedelta(days=1)).isoformat()
             d2 = (date.today() + timedelta(days=2)).isoformat()
             # Day 1: A has the newer edit. Day 2: B has the newer edit, and it's a deletion.
-            a.merge_days("kawaii", {d1: {"type": "work", "start": 960, "end": 1440, "updated": 2000},
+            a.merge_days("cat", {d1: {"type": "work", "start": 960, "end": 1440, "updated": 2000},
                                   d2: {"type": "off", "updated": 1000}})
-            b.merge_days("kawaii", {d1: {"type": "off", "updated": 1000},
+            b.merge_days("cat", {d1: {"type": "off", "updated": 1000},
                                   d2: {"type": "none", "updated": 3000}})
 
             def sync(x, y):  # what peer_sync_loop does: pull, merge, push
@@ -364,14 +377,14 @@ class PeerMergeTests(unittest.TestCase):
 
             sync(a, b)
             for s in (a, b):
-                self.assertEqual(s.people["kawaii"][d1]["start"], 960)
-                self.assertEqual(s.people["kawaii"][d2]["type"], "none")
+                self.assertEqual(s.people["cat"][d1]["start"], 960)
+                self.assertEqual(s.people["cat"][d2]["type"], "none")
             # An older copy arriving later never overwrites; a newer one always does.
-            b.merge_all({"kawaii": {d1: {"type": "off", "updated": 1500}}})
-            self.assertEqual(b.people["kawaii"][d1]["type"], "work")
-            b.merge_all({"kawaii": {d1: {"type": "off", "updated": 2500}}})
+            b.merge_all({"cat": {d1: {"type": "off", "updated": 1500}}})
+            self.assertEqual(b.people["cat"][d1]["type"], "work")
+            b.merge_all({"cat": {d1: {"type": "off", "updated": 2500}}})
             sync(b, a)
-            self.assertEqual(a.people["kawaii"][d1]["type"], "off")
+            self.assertEqual(a.people["cat"][d1]["type"], "off")
         finally:
             shutil.rmtree(a_dir)
             shutil.rmtree(b_dir)
@@ -379,32 +392,32 @@ class PeerMergeTests(unittest.TestCase):
     def test_carpools_and_messages_merge_between_servers(self):
         a_dir, b_dir = tempfile.mkdtemp(), tempfile.mkdtemp()
         try:
-            a, b = sz.Store(a_dir), sz.Store(b_dir)
+            a, b = TStore(a_dir), TStore(b_dir)
             announced = []
             b.on_new_message = announced.append
             day = (date.today() + timedelta(days=1)).isoformat()
-            rec = a.carpool_create("kawaii", "request", day, "from", ["samuel", "autism"])
+            rec = a.carpool_create("cat", "request", day, "from", ["ann", "ben"])
             snap = a.snapshot()
             b.merge_all(snap["people"], snap["carpools"], snap["messages"])
             self.assertIn(rec["id"], b.carpools)
             self.assertEqual(len(announced), 2)  # fresh messages get pushed on the other server too
-            # Samuel answers on A, Autism on B at the same time; both answers survive both ways.
-            a.carpool_respond("samuel", rec["id"], "yes")
-            b.carpool_respond("autism", rec["id"], "no")
+            # Ann answers on A, Ben on B at the same time; both answers survive both ways.
+            a.carpool_respond("ann", rec["id"], "yes")
+            b.carpool_respond("ben", rec["id"], "no")
             sa, sb = a.snapshot(), b.snapshot()
             a.merge_all(sb["people"], sb["carpools"], sb["messages"])
             b.merge_all(sa["people"], sa["carpools"], sa["messages"])
             for s in (a, b):
                 self.assertEqual({k: v["answer"] for k, v in s.carpools[rec["id"]]["responses"].items()},
-                                 {"samuel": "yes", "autism": "no"})
-                self.assertEqual(len([m for m in s.messages.values() if m["to"] == "kawaii"]), 2)
+                                 {"ann": "yes", "ben": "no"})
+                self.assertEqual(len([m for m in s.messages.values() if m["to"] == "cat"]), 2)
             # Read on one server -> read on the other.
-            a.mark_read("kawaii")
+            a.mark_read("cat")
             sa = a.snapshot()
             b.merge_all(sa["people"], sa["carpools"], sa["messages"])
-            self.assertTrue(all(m["read"] for m in b.messages.values() if m["to"] == "kawaii"))
+            self.assertTrue(all(m["read"] for m in b.messages.values() if m["to"] == "cat"))
             # Restart keeps it all.
-            self.assertIn(rec["id"], sz.Store(b_dir).carpools)
+            self.assertIn(rec["id"], TStore(b_dir).carpools)
         finally:
             shutil.rmtree(a_dir)
             shutil.rmtree(b_dir)
@@ -412,15 +425,15 @@ class PeerMergeTests(unittest.TestCase):
     def test_password_reset_from_setting_runs_once(self):
         d = tempfile.mkdtemp()
         try:
-            s = sz.Store(d)
-            s.set_password("kawaii", "abcd")
-            sz.reset_passwords(s, "kawaii")
-            self.assertFalse(s.has_password("kawaii"))
-            s.set_password("kawaii", "efgh")
-            sz.reset_passwords(s, "kawaii")  # same setting again (restart): nothing happens
-            self.assertTrue(s.has_password("kawaii"))
-            sz.reset_passwords(s, "kawaii #2")
-            self.assertFalse(s.has_password("kawaii"))
+            s = TStore(d)
+            s.set_password("cat", "abcd")
+            sz.reset_passwords(s, "cat")
+            self.assertFalse(s.has_password("cat"))
+            s.set_password("cat", "efgh")
+            sz.reset_passwords(s, "cat")  # same setting again (restart): nothing happens
+            self.assertTrue(s.has_password("cat"))
+            sz.reset_passwords(s, "cat #2")
+            self.assertFalse(s.has_password("cat"))
         finally:
             shutil.rmtree(d)
 
@@ -429,22 +442,22 @@ class PrefsTests(unittest.TestCase):
     def test_theme_follows_the_account_and_newest_wins_between_servers(self):
         dirs = [tempfile.mkdtemp(), tempfile.mkdtemp()]
         try:
-            a, b = sz.Store(dirs[0]), sz.Store(dirs[1])
-            a.set_prefs("kawaii", {"theme": "forest", "updated": 100})
-            self.assertEqual(a.snapshot("kawaii")["prefs"]["theme"], "forest")
-            self.assertEqual(a.snapshot("samuel")["prefs"], {})
-            b.set_prefs("kawaii", {"theme": "ocean", "updated": 200})
+            a, b = TStore(dirs[0]), TStore(dirs[1])
+            a.set_prefs("cat", {"theme": "forest", "updated": 100})
+            self.assertEqual(a.snapshot("cat")["prefs"]["theme"], "forest")
+            self.assertEqual(a.snapshot("ann")["prefs"], {})
+            b.set_prefs("cat", {"theme": "ocean", "updated": 200})
             sa, sb = a.snapshot(), b.snapshot()
             a.merge_all(sb["people"], sb["carpools"], sb["messages"], sb["prefs"])
             b.merge_all(sa["people"], sa["carpools"], sa["messages"], sa["prefs"])
             for s in (a, b):
-                self.assertEqual(s.prefs["kawaii"]["theme"], "ocean")
-            a.set_prefs("kawaii", {"theme": "rose", "updated": 150})  # older than what's there
-            self.assertEqual(a.prefs["kawaii"]["theme"], "ocean")
-            a.set_prefs("kawaii", {"theme": "x;<bad>", "updated": 999})
-            self.assertEqual(a.prefs["kawaii"]["theme"], "ocean")
-            self.assertLessEqual(a.set_prefs("kawaii", {"theme": "mint", "updated": sz.now_ms() * 2})["updated"], sz.now_ms())
-            self.assertEqual(sz.Store(dirs[0]).prefs["kawaii"]["theme"], "mint")  # saved
+                self.assertEqual(s.prefs["cat"]["theme"], "ocean")
+            a.set_prefs("cat", {"theme": "rose", "updated": 150})  # older than what's there
+            self.assertEqual(a.prefs["cat"]["theme"], "ocean")
+            a.set_prefs("cat", {"theme": "x;<bad>", "updated": 999})
+            self.assertEqual(a.prefs["cat"]["theme"], "ocean")
+            self.assertLessEqual(a.set_prefs("cat", {"theme": "mint", "updated": sz.now_ms() * 2})["updated"], sz.now_ms())
+            self.assertEqual(TStore(dirs[0]).prefs["cat"]["theme"], "mint")  # saved
         finally:
             for d in dirs:
                 shutil.rmtree(d)
@@ -458,52 +471,46 @@ class AccountSyncTests(unittest.TestCase):
         for d in self.dirs:
             shutil.rmtree(d)
 
-    def test_old_ids_are_migrated(self):
-        old = {v: k for k, v in sz.OLD_IDS.items()}  # new id -> old id
+    def test_data_from_before_accounts_becomes_accounts(self):
         d = self.dirs[0]
         day = date.today().isoformat()
         with open(os.path.join(d, "schedules.json"), "w") as f:
-            json.dump({"rev": 3, "people": {old["kawaii"]: {day: {"type": "off", "updated": 5}}},
-                       "carpools": {"c1": {"id": "c1", "from": old["samuel"], "kind": "offer", "day": day, "dir": "to",
-                                           "to": [old["kawaii"]], "created": 1,
-                                           "responses": {old["kawaii"]: {"answer": "yes", "at": 2}}}}}, f)
+            json.dump({"rev": 3, "people": {"cat": {day: {"type": "off", "updated": 5}}, "ann": {}},
+                       "carpools": {"c1": {"id": "c1", "from": "ann", "kind": "offer", "day": day, "dir": "to",
+                                           "to": ["cat"], "created": 1,
+                                           "responses": {"cat": {"answer": "yes", "at": 2}}}}}, f)
         s0 = sz.Store(d)
-        s0.set_password("kawaii", "pass1")
-        os.replace(os.path.join(d, "passwords", "kawaii.json"), os.path.join(d, "passwords", old["kawaii"] + ".json"))
-        s = sz.Store(d)
-        self.assertEqual(s.people["kawaii"][day]["type"], "off")
-        self.assertEqual(set(s.people), {"samuel", "autism", "kawaii"})
-        self.assertEqual(s.carpools["c1"]["from"], "samuel")
-        self.assertEqual(s.carpools["c1"]["responses"]["kawaii"]["answer"], "yes")
-        self.assertTrue(s.has_password("kawaii"))
-        token = s.login("kawaii", "pass1")
-        self.assertEqual(s.person_for_token(token), "kawaii")
-        # Old ids in requests still map, e.g. an old app asking about itself.
-        self.assertEqual(sz.pid(old["autism"].upper()), "autism")
+        self.assertEqual(s0.users["cat"]["name"], "Cat")
+        s0.set_password("cat", "pass1")
+        s = sz.Store(d)  # restart: same accounts, schedule, carpool and password
+        self.assertEqual(s.people["cat"][day]["type"], "off")
+        self.assertEqual(s.carpools["c1"]["responses"]["cat"]["answer"], "yes")
+        self.assertTrue(s.has_password("cat"))
+        self.assertTrue(sz.parse_color(s.users["cat"]["color"]))
 
     def test_password_most_recent_change_wins_and_tokens_are_shared(self):
-        a, b = sz.Store(self.dirs[0]), sz.Store(self.dirs[1])
-        t = a.set_password("kawaii", "first")
+        a, b = TStore(self.dirs[0]), TStore(self.dirs[1])
+        t = a.set_password("cat", "first")
         b.merge_passwords(a.snapshot()["passwords"])
-        self.assertEqual(b.person_for_token(t), "kawaii")  # one sign-in works on both servers
-        t2 = b.login("kawaii", "first")
+        self.assertEqual(b.person_for_token(t), "cat")  # one sign-in works on both servers
+        t2 = b.login("cat", "first")
         self.assertTrue(t2)
         a.merge_passwords(b.snapshot()["passwords"])
-        self.assertEqual(a.person_for_token(t2), "kawaii")
+        self.assertEqual(a.person_for_token(t2), "cat")
         # Reset on B, newer: A loses the password too; the old record can't come back.
         time.sleep(0.01)
-        b.reset_password("kawaii")
+        b.reset_password("cat")
         a.merge_passwords(b.snapshot()["passwords"])
-        self.assertFalse(a.has_password("kawaii"))
+        self.assertFalse(a.has_password("cat"))
         self.assertIsNone(a.person_for_token(t))
-        b.merge_passwords({"kawaii": {"salt": "00", "hash": "x", "changed": 1, "tokens": []}})  # older
-        self.assertFalse(b.has_password("kawaii"))
+        b.merge_passwords({"cat": {"salt": "00", "hash": "x", "changed": 1, "tokens": []}})  # older
+        self.assertFalse(b.has_password("cat"))
         # A new password set on A afterwards is newer: it wins everywhere.
         time.sleep(0.01)
-        a.set_password("kawaii", "second")
+        a.set_password("cat", "second")
         b.merge_passwords(a.snapshot()["passwords"])
-        self.assertTrue(b.login("kawaii", "second"))
-        self.assertIsNone(b.login("kawaii", "first"))
+        self.assertTrue(b.login("cat", "second"))
+        self.assertIsNone(b.login("cat", "first"))
 
 
 class TwoServersTests(unittest.TestCase):
@@ -516,7 +523,7 @@ class TwoServersTests(unittest.TestCase):
         try:
             sz.BASE_PATH = "/ScheduleZero"
             os.environ["SZ_PEER_KEY"] = "test-key"
-            stores = [sz.Store(d) for d in dirs]
+            stores = [TStore(d) for d in dirs]
             for st in stores:
                 h = sz.QuietServer(("127.0.0.1", 0), sz.make_handler(st, False, sz.PushStore(st.dir, st), None))
                 threading.Thread(target=h.serve_forever, daemon=True).start()
@@ -540,28 +547,178 @@ class TwoServersTests(unittest.TestCase):
                     time.sleep(0.1)
                 return False
 
+            # An account made on the NAS shows up on debian.
+            new = call(1, "POST", "/api/users/create", {"name": "Newbie", "color": "#00FF00", "password": "pw9999"})
+            self.assertTrue(eventually(lambda: new["id"] in stores[0].users))
+            self.assertTrue(eventually(lambda: stores[0].person_for_token(new["token"]) == new["id"]))
             # Password set on debian works on the NAS, and so does the login token.
-            tok = call(0, "POST", "/api/auth/setup", {"person": "kawaii", "password": "pw1234"})["token"]
-            self.assertTrue(eventually(lambda: stores[1].person_for_token(tok) == "kawaii"))
+            tok = call(0, "POST", "/api/auth/setup", {"person": "cat", "password": "pw1234"})["token"]
+            self.assertTrue(eventually(lambda: stores[1].person_for_token(tok) == "cat"))
             # Schedules both ways, newest wins.
             day = (date.today() + timedelta(days=1)).isoformat()
             call(0, "POST", "/api/schedule", {"days": {day: {"type": "off", "updated": sz.now_ms() - 5000}}}, tok)
             call(1, "POST", "/api/schedule", {"days": {day: {"type": "work", "start": 960, "end": 1440, "updated": sz.now_ms()}}}, tok)
-            self.assertTrue(eventually(lambda: stores[0].people["kawaii"].get(day, {}).get("type") == "work"))
+            self.assertTrue(eventually(lambda: stores[0].people["cat"].get(day, {}).get("type") == "work"))
             # A carpool made on the NAS shows up on debian with its inbox message.
-            s_tok = call(1, "POST", "/api/auth/setup", {"person": "samuel", "password": "pw5678"})["token"]
-            rec = call(1, "POST", "/api/carpool", {"action": "create", "kind": "offer", "day": day, "dir": "to", "to": ["kawaii"]}, s_tok)["carpool"]
+            s_tok = call(1, "POST", "/api/auth/setup", {"person": "ann", "password": "pw5678"})["token"]
+            rec = call(1, "POST", "/api/carpool", {"action": "create", "kind": "offer", "day": day, "dir": "to", "to": ["cat"]}, s_tok)["carpool"]
             self.assertTrue(eventually(lambda: rec["id"] in stores[0].carpools))
             self.assertTrue(eventually(lambda: any(m["carpool"] == rec["id"] for m in stores[0].messages.values())))
             # Answered on debian -> the answer reaches the NAS.
             call(0, "POST", "/api/carpool", {"action": "respond", "id": rec["id"], "answer": "yes"}, tok)
-            self.assertTrue(eventually(lambda: stores[1].carpools[rec["id"]]["responses"].get("kawaii", {}).get("answer") == "yes"))
+            self.assertTrue(eventually(lambda: stores[1].carpools[rec["id"]]["responses"].get("cat", {}).get("answer") == "yes"))
         finally:
             for h in servers:
                 h.shutdown()
             for d in dirs:
                 shutil.rmtree(d)
             os.environ.pop("SZ_PEER_KEY", None)
+
+
+class AccountTests(unittest.TestCase):
+    def setUp(self):
+        self.dirs = [tempfile.mkdtemp(), tempfile.mkdtemp()]
+
+    def tearDown(self):
+        for d in self.dirs:
+            shutil.rmtree(d)
+
+    def test_colours(self):
+        for good in ("#FF0000", "#00ffff", "#FFFFFF", "#80FF00", "#1a2bff"):
+            self.assertTrue(sz.parse_color(good, main=True), good)
+        for bad in ("#000000", "#FE0000", "#123456", "red", "#FFF", ""):
+            self.assertIsNone(sz.parse_color(bad, main=True), bad)
+        self.assertEqual(sz.parse_color("#000000"), "#000000")  # black is fine as an accent
+
+    def test_create_edit_and_sync_accounts(self):
+        a, b = sz.Store(self.dirs[0]), sz.Store(self.dirs[1])
+        uid, token = a.create_user("  Sam  ", "#00ffff", "", "abcd")
+        self.assertEqual(a.users[uid]["name"], "Sam")
+        self.assertEqual(a.users[uid]["accent"], "#00FFFF")  # accent defaults to the colour
+        self.assertEqual(a.person_for_token(token), uid)
+        with self.assertRaises(ValueError):
+            a.create_user("sam", "#FF0000", "", "abcd")  # name taken (any case)
+        with self.assertRaises(ValueError):
+            a.create_user("Dark", "#101010", "", "abcd")  # not bright
+        with self.assertRaises(ValueError):
+            a.create_user("Short", "#FF0000", "", "ab")
+        a.update_user(uid, {"accent": "#000000", "name": "Sammy"})
+        snap = a.snapshot()
+        b.merge_all(snap["people"], snap["carpools"], snap["messages"], snap["prefs"], snap["users"])
+        b.merge_passwords(snap["passwords"])
+        self.assertEqual(b.users[uid]["name"], "Sammy")
+        self.assertEqual(b.users[uid]["accent"], "#000000")
+        self.assertEqual(b.person_for_token(token), uid)
+        # A later edit on B wins back on A.
+        time.sleep(0.01)
+        b.update_user(uid, {"color": "#FF00FF"})
+        sb = b.snapshot()
+        a.merge_all(sb["people"], sb["carpools"], sb["messages"], sb["prefs"], sb["users"])
+        self.assertEqual(a.users[uid]["color"], "#FF00FF")
+        self.assertEqual([u["id"] for u in a.users_public()], [uid])
+        self.assertTrue(a.users_public()[0]["hasPassword"])
+
+    def test_deleting_the_password_file_is_a_reset_that_spreads(self):
+        a, b = TStore(self.dirs[0]), TStore(self.dirs[1])
+        a.set_password("cat", "first")
+        b.merge_passwords(a.snapshot()["passwords"])
+        os.remove(os.path.join(a.pw_dir, "cat.json"))  # by hand, on the server
+        self.assertFalse(a.has_password("cat"))
+        time.sleep(0.01)
+        b.merge_passwords(a.snapshot()["passwords"])
+        self.assertFalse(b.has_password("cat"))  # the other server didn't bring it back
+        a.merge_passwords(b.snapshot()["passwords"])
+        self.assertFalse(a.has_password("cat"))
+        self.assertFalse([u for u in a.users_public() if u["id"] == "cat"][0]["hasPassword"])
+
+    def test_carpool_limits(self):
+        a = TStore(self.dirs[0])
+        days = [(date.today() + timedelta(days=i)).isoformat() for i in range(1, 6)]
+        a.carpool_create("cat", "request", days[0], "to", ["ann"])
+        with self.assertRaises(ValueError):  # one per day and direction
+            a.carpool_create("cat", "offer", days[0], "to", ["ben"])
+        a.carpool_create("cat", "offer", days[0], "from", ["ben"])  # the other direction is fine
+        c3 = a.carpool_create("cat", "request", days[1], "to", ["ann"])
+        with self.assertRaises(ValueError):  # three open at most
+            a.carpool_create("cat", "request", days[2], "to", ["ann"])
+        a.carpool_cancel("cat", c3["id"])
+        a.carpool_create("cat", "request", days[2], "to", ["ann"])  # room again
+        a.carpool_create("ann", "request", days[3], "to", ["cat"])  # others have their own limit
+
+    def test_prefs_carry_nicknames_rate_and_clock(self):
+        a = TStore(self.dirs[0])
+        a.set_prefs("cat", {"updated": 5, "theme": "midnight:purple:material", "nicknames": {"ann": " Sam  "},
+                               "hourlyRate": "18.5", "clockStyle": "ios", "scheduleName": "K. Smith"})
+        p = a.snapshot("cat")["prefs"]
+        self.assertEqual(p["nicknames"], {"ann": "Sam"})
+        self.assertEqual(p["hourlyRate"], 18.5)
+        self.assertEqual(p["clockStyle"], "ios")
+        self.assertEqual(p["scheduleName"], "K. Smith")
+        a.set_prefs("cat", {"updated": 6, "clockStyle": "nonsense"})
+        self.assertEqual(a.snapshot("cat")["prefs"]["clockStyle"], "android")
+
+    def test_api_create_user_and_ping_lists_users_and_backups(self):
+        st = sz.Store(self.dirs[0])
+        h = sz.QuietServer(("127.0.0.1", 0), sz.make_handler(st, False, None, None))
+        threading.Thread(target=h.serve_forever, daemon=True).start()
+        base = "http://127.0.0.1:%d" % h.server_address[1]
+        try:
+            def post(path, body, token=None):
+                hd = {"Content-Type": "application/json"}
+                if token:
+                    hd["Authorization"] = "Bearer " + token
+                try:
+                    with urlopen(Request(base + path, data=json.dumps(body).encode(), method="POST", headers=hd)) as r:
+                        return r.status, json.loads(r.read())
+                except HTTPError as e:
+                    return e.code, json.loads(e.read())
+            st_, r = post("/api/users/create", {"name": "Ana", "color": "#ff8000", "accent": "#000000", "password": "pw12"})
+            self.assertEqual(st_, 200)
+            st_, r2 = post("/api/users/create", {"name": "ana", "color": "#ff8000", "password": "pw12"})
+            self.assertEqual((st_, r2["error"]), (400, "Someone already has that name."))
+            st_, r3 = post("/api/users/update", {"name": "Anna"}, r["token"])
+            self.assertEqual(r3["user"]["name"], "Anna")
+            with urlopen(base + "/api/users") as resp:
+                users = json.loads(resp.read())["users"]
+            self.assertEqual([(u["name"], u["accent"], u["hasPassword"]) for u in users], [("Anna", "#000000", True)])
+            st.note_peer_url("https://other.example")
+            with urlopen(base + "/api/ping") as resp:
+                self.assertEqual(json.loads(resp.read())["backups"], ["https://other.example"])
+        finally:
+            h.shutdown()
+
+
+class ScheduleReaderTests(unittest.TestCase):
+    def words(self, rows):
+        out = []
+        for li, row in enumerate(rows):
+            for text, x in row:
+                out.append({"text": text, "x": x, "y": 100 + li * 40, "w": 30, "h": 20, "line": ("1", "1", str(li))})
+        return out
+
+    def test_finds_the_row_and_reads_each_day(self):
+        rows = [
+            [("Name", 10), ("11/30", 200), ("12/1", 300), ("12/2", 400), ("12/3", 500), ("12/4", 600), ("12/5", 700), ("12/6", 800)],
+            [("Smith,", 10), ("Joe", 60), ("4p-12a", 200), ("OFF", 300), ("5-11", 400), ("4:00PM-12:30AM", 500)],
+            [("Doe,", 10), ("Kay", 60), ("12p-8p", 200), ("off", 300), ("1600-2400", 400), ("OFF", 500), ("5p-1a", 600), ("off", 700), ("3pm-11pm", 800)],
+        ]
+        r = sz.parse_schedule_words(self.words(rows), "Kay Doe", date(2026, 11, 30))
+        d = r["days"]
+        self.assertEqual(d["2026-11-30"], {"type": "work", "start": 720, "end": 1200, "text": "12p-8p"})
+        self.assertEqual(d["2026-12-01"]["type"], "off")
+        self.assertEqual((d["2026-12-02"]["start"], d["2026-12-02"]["end"]), (960, 1440))
+        self.assertEqual((d["2026-12-04"]["start"], d["2026-12-04"]["end"]), (1020, 1500))
+        self.assertEqual((d["2026-12-06"]["start"], d["2026-12-06"]["end"]), (900, 1380))
+        joe = sz.parse_schedule_words(self.words(rows), "Joe Smith", date(2026, 11, 30))["days"]
+        self.assertEqual((joe["2026-12-03"]["start"], joe["2026-12-03"]["end"]), (960, 1470))
+        self.assertIn("error", sz.parse_schedule_words(self.words(rows), "Nobody Here", date(2026, 11, 30)))
+
+    def test_weekday_header_uses_the_week(self):
+        rows = [[("Name", 10), ("Mon", 200), ("Tue", 300), ("Wed", 400)],
+                [("Kay", 10), ("4p-12a", 200), ("off", 300), ("6p-2a", 400)]]
+        d = sz.parse_schedule_words(self.words(rows), "kay", date(2026, 12, 2))["days"]
+        self.assertEqual(sorted(d), ["2026-11-30", "2026-12-01", "2026-12-02"])
+        self.assertEqual((d["2026-12-02"]["start"], d["2026-12-02"]["end"]), (1080, 1560))
 
 
 if __name__ == "__main__":

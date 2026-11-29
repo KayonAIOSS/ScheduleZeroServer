@@ -55,30 +55,44 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, unquote, urlparse
 from urllib.request import Request, urlopen
 
-VERSION = "2.3.0"
-
-PEOPLE = {
-    "samuel": {"name": "Samuel", "color": "#E53935"},
-    "autism": {"name": "Autism", "color": "#1E88E5"},
-    "kawaii": {"name": "Kawaii", "color": "#9C4DFF"},
-}
-# Ids used before the switch to these names (2026-11). Old data, tokens and app versions still map.
-OLD_IDS = {"sa" + "my": "samuel", "aus" + "tin": "autism", "ka" + "yo": "kawaii"}
-
+VERSION = "3.0.0"
 
 def pid(person) -> str:
-    """A person id from a request or old data, with old ids mapped to the current ones."""
-    p = str(person or "").strip().lower()
-    return OLD_IDS.get(p, p)
+    """A user id from a request."""
+    return str(person or "").strip().lower()[:40]
 
 
-PROTOCOL_VERSION = 1
+HEX = "0123456789abcdef"
+
+
+def parse_color(c, main: bool = False):
+    """"#RRGGBB" (any case) -> "#RRGGBB", or None. A main colour needs at least one channel at
+    255 (bright colours: red, cyan, white... but not black or dark ones). Accents can be anything."""
+    c = str(c or "").strip().lower()
+    if len(c) != 7 or c[0] != "#" or any(ch not in HEX for ch in c[1:]):
+        return None
+    rgb = [int(c[i:i + 2], 16) for i in (1, 3, 5)]
+    if main and max(rgb) != 255:
+        return None
+    return c.upper()
+
+
+def clean_name(n) -> str:
+    return " ".join(str(n or "").split())[:24]
+
+
+# Colours for accounts made from data saved before accounts lived on the server.
+LEGACY_COLORS = ["#FF3D3D", "#3D8BFF", "#9C4DFF", "#3DFF8B", "#FFB33D", "#3DF2FF"]
+
+PROTOCOL_VERSION = 2
 MAX_WAIT_SECONDS = 25
 KEEP_DAYS = 16 * 7          # history kept on the server
 MAX_FUTURE_DAYS = 400       # ignore absurd dates
 PBKDF2_ITERATIONS = 200_000
 MIN_PASSWORD_LEN = 4
 MAX_BODY = 256 * 1024
+MAX_OCR_BODY = 12 * 1024 * 1024   # a phone photo of a printed schedule, base64
+MAX_CARPOOLS = 3                  # open requests + offers per person
 FUTURE_SLACK_MS = 2 * 60 * 1000  # device edit times further ahead than this are clamped to now
 MESSAGE_KEEP_DAYS = 60
 INBOX_LIMIT = 100
@@ -126,45 +140,41 @@ class Store:
         self.cond = threading.Condition()
         raw = read_json(self.sched_path, {})
         self.rev = int(raw.get("rev", 0))
-        self.people = {p: {} for p in PEOPLE}
-        for who, days in (raw.get("people") or {}).items():  # old ids merge into the new ones
-            mine = self.people.setdefault(pid(who), {})
-            for d, e in (days or {}).items():
-                if d not in mine or int(e.get("updated", 0)) > int(mine[d].get("updated", 0)):
-                    mine[d] = e
-        self.people = {p: self.people[p] for p in PEOPLE}
+        # Accounts: {id: {"name", "color", "accent", "created", "updated"}}.
+        self.users = {}
+        for uid, u in dict(raw.get("users", {})).items():
+            clean = clean_user(u)
+            if clean:
+                self.users[pid(uid)] = clean
+        # Data saved before accounts lived on the server: an account for each schedule owner and
+        # each password file, so nobody loses their schedule or login.
+        legacy = [w for w in (raw.get("people") or {}) if pid(w) not in self.users]
+        legacy += [f[:-5] for f in sorted(os.listdir(self.pw_dir))
+                   if f.endswith(".json") and not f.startswith(".") and f[:-5] not in self.users and f[:-5] not in legacy]
+        for i, who in enumerate(legacy):
+            col = LEGACY_COLORS[i % len(LEGACY_COLORS)]
+            self.users[pid(who)] = {"name": clean_name(who.capitalize()) or "User", "color": col, "accent": col,
+                                    "created": 0, "updated": 1}
+        self.people = {u: dict((raw.get("people") or {}).get(u, {})) for u in self.users}
         self.carpools = {}
         for cid, rec in dict(raw.get("carpools", {})).items():
-            clean = clean_carpool(rec)
+            clean = clean_carpool(rec, self.users)
             if clean:
                 self.carpools[cid] = clean
-        self.messages = {}
-        for mid, msg in dict(raw.get("messages", {})).items():
-            if isinstance(msg, dict):
-                msg["to"], msg["from"] = pid(msg.get("to")), pid(msg.get("from"))
-                self.messages[mid] = msg
-        # Per-account preferences that follow the person to every device (e.g. the app theme).
-        self.prefs = {}
-        for who, rec in dict(raw.get("prefs", {})).items():
-            if pid(who) in PEOPLE and isinstance(rec, dict):
-                self.prefs[pid(who)] = rec
+        self.messages = {m: msg for m, msg in dict(raw.get("messages", {})).items()
+                         if isinstance(msg, dict) and msg.get("to") in self.users}
+        # Per-account preferences that follow the person to every device.
+        self.prefs = {u: rec for u, rec in dict(raw.get("prefs", {})).items() if u in self.users and isinstance(rec, dict)}
+        # Addresses other servers announced for themselves (offered to web apps as a backup).
+        self.peer_urls = dict(raw.get("peerUrls", {}))
         self.devices = read_json(self.dev_path, {})
-        for d in self.devices.values():
-            if isinstance(d, dict) and d.get("person"):
-                d["person"] = pid(d["person"])
-        for old, new in OLD_IDS.items():  # password files of old ids
-            old_path, new_path = os.path.join(self.pw_dir, old + ".json"), os.path.join(self.pw_dir, new + ".json")
-            if os.path.isfile(old_path):
-                if not os.path.isfile(new_path):
-                    os.replace(old_path, new_path)
-                else:
-                    os.remove(old_path)
+        # Password files this server has seen, so deleting one by hand counts as a reset.
+        self.known_pw = read_json(os.path.join(self.pw_dir, ".known.json"), {})
         # Called with each new inbox message (from this server or a peer), outside the lock.
         self.on_new_message = None
         self._prune()
-        if raw and set(raw.get("people", {})) != set(PEOPLE):
-            self._save_schedules()  # finish moving old ids over
-            atomic_write_json(self.dev_path, self.devices)
+        if legacy or (raw and "users" not in raw):
+            self._save_schedules()  # finish turning old data into accounts
 
     # ---------- schedules ----------
 
@@ -180,8 +190,9 @@ class Store:
             del self.messages[mid]
 
     def _save_schedules(self) -> None:
-        atomic_write_json(self.sched_path, {"rev": self.rev, "people": self.people, "carpools": self.carpools,
-                                            "messages": self.messages, "prefs": self.prefs})
+        atomic_write_json(self.sched_path, {"rev": self.rev, "users": self.users, "people": self.people,
+                                            "carpools": self.carpools, "messages": self.messages,
+                                            "prefs": self.prefs, "peerUrls": self.peer_urls})
 
     def _changed(self) -> None:
         """Call with the lock held after any change: new revision, save, wake long-polls."""
@@ -195,10 +206,12 @@ class Store:
         out = {
             "rev": self.rev,
             "serverTime": now_ms(),
+            "users": self.users_public(),
             "people": {p: dict(days) for p, days in self.people.items()},
             "carpools": sorted(self.carpools.values(), key=lambda c: (c.get("day", ""), c.get("created", 0))),
         }
         if person is None:
+            out["users"] = dict(self.users)
             out["prefs"] = dict(self.prefs)
             out["messages"] = list(self.messages.values())
             out["passwords"] = self.password_records()
@@ -243,13 +256,20 @@ class Store:
                 self._changed()
         return applied
 
-    def merge_all(self, people: dict, carpools=None, messages=None, prefs=None) -> int:
-        """Peer sync: schedules, carpools and inbox messages from another server."""
+    def merge_all(self, people: dict, carpools=None, messages=None, prefs=None, users=None) -> int:
+        """Peer sync: accounts, schedules, carpools, preferences and inbox messages from another server.
+        For each item the most recent change wins."""
         total = 0
+        if isinstance(users, dict):
+            with self.cond:
+                n = sum(self._merge_user(pid(uid), u) for uid, u in users.items())
+                if n:
+                    self._changed()
+                total += n
         if isinstance(people, dict):
             for person, days in people.items():
                 person = pid(person)
-                if person in PEOPLE and isinstance(days, dict):
+                if person in self.users and isinstance(days, dict):
                     total += self.merge_days(person, days)
         new_msgs = []
         with self.cond:
@@ -271,20 +291,86 @@ class Store:
     # ---------- preferences ----------
 
     def _merge_prefs(self, person: str, rec) -> int:
-        """The most recently changed preferences win (call with the lock held)."""
-        if person not in PEOPLE or not isinstance(rec, dict):
+        """The most recently changed preferences win, as a whole (call with the lock held)."""
+        if person not in self.users:
             return 0
-        try:
-            updated = int(rec.get("updated", 0))
-        except (TypeError, ValueError):
+        clean = clean_prefs(rec)
+        if clean is None or clean["updated"] <= int(self.prefs.get(person, {}).get("updated", 0)):
             return 0
-        theme = str(rec.get("theme", ""))[:32]
-        if theme and not all(c.isalnum() or c == "-" for c in theme):
-            return 0
-        if updated <= int(self.prefs.get(person, {}).get("updated", 0)):
-            return 0
-        self.prefs[person] = {"theme": theme, "updated": updated}
+        self.prefs[person] = clean
         return 1
+
+    # ---------- accounts ----------
+
+    def users_public(self) -> list:
+        """Everyone's name, colours and whether they have a password (for pickers and dots)."""
+        return [{"id": u, **{k: rec[k] for k in ("name", "color", "accent")}, "hasPassword": self.has_password(u)}
+                for u, rec in sorted(self.users.items(), key=lambda x: (x[1].get("created", 0), x[0]))]
+
+    def note_peer_url(self, url: str) -> None:
+        """Another server told us its own address: offer it to web apps as their backup."""
+        with self.cond:
+            if url not in self.peer_urls:
+                self.peer_urls[url] = now_ms()
+                self._save_schedules()
+
+    def user_name(self, person: str) -> str:
+        return self.users.get(person, {}).get("name", "Someone")
+
+    def _merge_user(self, uid: str, rec) -> int:
+        clean = clean_user(rec)
+        if not uid or clean is None or clean["updated"] <= int(self.users.get(uid, {}).get("updated", 0)):
+            return 0
+        self.users[uid] = clean
+        self.people.setdefault(uid, {})
+        return 1
+
+    def _name_taken(self, name: str, except_id: str = None) -> bool:
+        return any(u != except_id and r["name"].lower() == name.lower() for u, r in self.users.items())
+
+    def create_user(self, name, color, accent, password: str):
+        """A new account with its password. Returns (id, token)."""
+        name, color = clean_name(name), parse_color(color, main=True)
+        accent = parse_color(accent) or color
+        if not name:
+            raise ValueError("Pick a name.")
+        if not color:
+            raise ValueError("Pick a bright colour (at least one of red, green or blue at full).")
+        if len(password) < MIN_PASSWORD_LEN:
+            raise ValueError(f"Use at least {MIN_PASSWORD_LEN} characters for the password.")
+        with self.cond:
+            if self._name_taken(name):
+                raise ValueError("Someone already has that name.")
+            uid = "u" + secrets.token_hex(5)
+            self.users[uid] = {"name": name, "color": color, "accent": accent, "created": now_ms(), "updated": now_ms()}
+            self.people[uid] = {}
+            self._changed()
+        return uid, self.set_password(uid, password)
+
+    def update_user(self, uid: str, fields: dict) -> dict:
+        with self.cond:
+            cur = dict(self.users[uid])
+            if "name" in fields:
+                name = clean_name(fields.get("name"))
+                if not name:
+                    raise ValueError("Pick a name.")
+                if self._name_taken(name, uid):
+                    raise ValueError("Someone already has that name.")
+                cur["name"] = name
+            if "color" in fields:
+                c = parse_color(fields.get("color"), main=True)
+                if not c:
+                    raise ValueError("Pick a bright colour (at least one of red, green or blue at full).")
+                cur["color"] = c
+            if "accent" in fields:
+                a = parse_color(fields.get("accent"))
+                if not a:
+                    raise ValueError("That accent isn't a colour.")
+                cur["accent"] = a
+            cur["updated"] = max(now_ms(), int(cur.get("updated", 0)) + 1)
+            self.users[uid] = cur
+            self._changed()
+            return cur
 
     def set_prefs(self, person: str, rec: dict) -> dict:
         """From a device. Its time can't be in the future (same rule as schedule edits)."""
@@ -313,7 +399,7 @@ class Store:
             return 0
         cur = self.carpools.get(rec["id"])
         if cur is None:
-            clean = clean_carpool(rec)
+            clean = clean_carpool(rec, self.users)
             if clean is None:
                 return 0
             self.carpools[clean["id"]] = clean
@@ -324,7 +410,7 @@ class Store:
             changed = 1
         for who, ans in (rec.get("responses") or {}).items():
             who = pid(who)
-            if who in PEOPLE and isinstance(ans, dict) and ans.get("answer") in ("yes", "no"):
+            if who in self.users and isinstance(ans, dict) and ans.get("answer") in ("yes", "no"):
                 old = cur.setdefault("responses", {}).get(who)
                 if old is None or int(ans.get("at", 0)) > int(old.get("at", 0)):
                     cur["responses"][who] = {"answer": ans["answer"], "at": int(ans.get("at", 0))}
@@ -338,7 +424,7 @@ class Store:
         if not isinstance(msg, dict) or not isinstance(msg.get("id"), str):
             return 0, False
         msg = {**msg, "to": pid(msg.get("to")), "from": pid(msg.get("from"))}
-        if msg["to"] not in PEOPLE:
+        if msg["to"] not in self.users:
             return 0, False
         cur = self.messages.get(msg["id"])
         if cur is None:
@@ -378,15 +464,22 @@ class Store:
 
     def carpool_create(self, person: str, kind: str, day: str, direction: str, to, note: str = "") -> dict:
         rec = clean_carpool({"id": "c" + secrets.token_hex(8), "from": person, "kind": kind, "day": day,
-                             "dir": direction, "to": to, "note": note, "created": now_ms()})
+                             "dir": direction, "to": to, "note": note, "created": now_ms()}, self.users)
         if rec is None or person in rec["to"] or not rec["to"]:
             raise ValueError("bad carpool")
         msgs = []
         with self.cond:
+            today = date.today().isoformat()
+            mine = [c for c in self.carpools.values()
+                    if c["from"] == person and not c.get("cancelled") and c["day"] >= today]
+            if any(c["day"] == rec["day"] and c["dir"] == rec["dir"] for c in mine):
+                raise ValueError("You already asked or offered for that day and direction. Cancel it first to change it.")
+            if len(mine) >= MAX_CARPOOLS:
+                raise ValueError(f"You can have up to {MAX_CARPOOLS} open ride requests and offers. Cancel one first.")
             self.carpools[rec["id"]] = rec
             where = DIR_WORDS[direction]
-            title = (f"{name(person)} asks for a ride {where}" if kind == "request"
-                     else f"{name(person)} can drive you {where}")
+            title = (f"{self.user_name(person)} asks for a ride {where}" if kind == "request"
+                     else f"{self.user_name(person)} can drive you {where}")
             body = nice_day(day) + self._times(person, day, direction)
             if rec["note"]:
                 body += f" · “{rec['note']}”"
@@ -407,11 +500,11 @@ class Store:
             rec["updated"] = now_ms()
             where = DIR_WORDS[rec["dir"]]
             if rec["kind"] == "request":
-                title = (f"{name(person)} will drive you {where}" if answer == "yes"
-                         else f"{name(person)} can't drive you {where}")
+                title = (f"{self.user_name(person)} will drive you {where}" if answer == "yes"
+                         else f"{self.user_name(person)} can't drive you {where}")
             else:
-                title = (f"{name(person)} is riding with you {where}" if answer == "yes"
-                         else f"{name(person)} doesn't need your ride {where}")
+                title = (f"{self.user_name(person)} is riding with you {where}" if answer == "yes"
+                         else f"{self.user_name(person)} doesn't need your ride {where}")
             msgs.append(self._message(rec["from"], person, "carpool-answer", rec, title, nice_day(rec["day"]) + "."))
             self._changed()
         self._announce(msgs)
@@ -425,7 +518,7 @@ class Store:
                 raise ValueError("only the sender can cancel")
             if not rec.get("cancelled"):
                 rec["cancelled"] = rec["updated"] = now_ms()
-                title = f"{name(person)} cancelled the carpool {DIR_WORDS[rec['dir']]}"
+                title = f"{self.user_name(person)} cancelled the carpool {DIR_WORDS[rec['dir']]}"
                 for p in rec["to"]:
                     msgs.append(self._message(p, person, "carpool-cancel", rec, title, nice_day(rec["day"]) + "."))
                 self._changed()
@@ -476,8 +569,19 @@ class Store:
     def _pw_path(self, person: str) -> str:
         return os.path.join(self.pw_dir, person + ".json")
 
+    def _write_pw(self, person: str, rec: dict) -> None:
+        atomic_write_json(self._pw_path(person), rec)
+        if self.known_pw.get(person) != rec.get("changed"):
+            self.known_pw[person] = rec.get("changed")
+            atomic_write_json(os.path.join(self.pw_dir, ".known.json"), self.known_pw)
+
     def _pw(self, person: str):
-        rec = read_json(self._pw_path(person), None)
+        path = self._pw_path(person)
+        if not os.path.isfile(path) and self.known_pw.get(person) is not None and person in self.users:
+            # The file was deleted by hand: treat it as a reset so the other server follows
+            # instead of handing the old password back.
+            self._write_pw(person, {"hash": None, "changed": now_ms(), "tokens": []})
+        rec = read_json(path, None)
         if isinstance(rec, dict) and "changed" not in rec:
             rec["changed"] = int(rec.get("created", 0) or 0)
         return rec
@@ -500,13 +604,13 @@ class Store:
                 "tokens": [],
             }
             token = self._new_token(person, rec)
-            atomic_write_json(self._pw_path(person), rec)
+            self._write_pw(person, rec)
             return token
 
     def reset_password(self, person: str) -> None:
         """Forgets the password (and signs out every device); the person creates a new one."""
         with self.cond:
-            atomic_write_json(self._pw_path(person), {"hash": None, "changed": now_ms(), "tokens": []})
+            self._write_pw(person, {"hash": None, "changed": now_ms(), "tokens": []})
 
     def login(self, person: str, password: str):
         with self.cond:
@@ -517,7 +621,7 @@ class Store:
             if not hmac.compare_digest(expected, rec["hash"]):
                 return None
             token = self._new_token(person, rec)
-            atomic_write_json(self._pw_path(person), rec)
+            self._write_pw(person, rec)
             return token
 
     def _new_token(self, person: str, rec: dict) -> str:
@@ -528,7 +632,7 @@ class Store:
 
     def password_records(self) -> dict:
         out = {}
-        for p in PEOPLE:
+        for p in self.users:
             rec = self._pw(p)
             if rec:
                 out[p] = {k: rec.get(k) for k in ("salt", "iterations", "hash", "created", "changed", "tokens")}
@@ -542,7 +646,7 @@ class Store:
         with self.cond:
             for person, inc in incoming.items():
                 person = pid(person)
-                if person not in PEOPLE or not isinstance(inc, dict):
+                if person not in self.users or not isinstance(inc, dict):
                     continue
                 try:
                     inc_changed = int(inc.get("changed", 0) or 0)
@@ -556,13 +660,13 @@ class Store:
                     continue
                 cur = self._pw(person)
                 if cur is None or inc_changed > int(cur.get("changed", 0)):
-                    atomic_write_json(self._pw_path(person), clean)
+                    self._write_pw(person, clean)
                     n += 1
                 elif inc_changed == int(cur.get("changed", 0)) and cur.get("hash") == clean["hash"]:
                     merged = list(dict.fromkeys(cur.get("tokens", []) + tokens))[-50:]
                     if merged != cur.get("tokens", []):
                         cur["tokens"] = merged
-                        atomic_write_json(self._pw_path(person), cur)
+                        self._write_pw(person, cur)
                         n += 1
         return n
 
@@ -570,7 +674,7 @@ class Store:
         if not token or "." not in token:
             return None
         person = pid(token.split(".", 1)[0])
-        if person not in PEOPLE:
+        if person not in self.users:
             return None
         rec = self._pw(person)  # reset => every token is void
         if not rec or not rec.get("hash"):
@@ -610,8 +714,45 @@ def validate_entry(day: str, entry):
     return None
 
 
-def name(person: str) -> str:
-    return PEOPLE.get(person, {}).get("name", person)
+def clean_user(rec):
+    if not isinstance(rec, dict):
+        return None
+    name, color = clean_name(rec.get("name")), parse_color(rec.get("color"))
+    if not name or not color:
+        return None
+    try:
+        return {"name": name, "color": color, "accent": parse_color(rec.get("accent")) or color,
+                "created": int(rec.get("created", 0) or 0), "updated": int(rec.get("updated", 0) or 0)}
+    except (TypeError, ValueError):
+        return None
+
+
+CLOCK_STYLES = ("android", "ios")
+
+
+def clean_prefs(rec):
+    """Per-account preferences: theme, nicknames for other people, pay rate, clock style, the name
+    as printed on schedules (for the photo import)."""
+    if not isinstance(rec, dict):
+        return None
+    try:
+        out = {"updated": int(rec.get("updated", 0))}
+    except (TypeError, ValueError):
+        return None
+    theme = str(rec.get("theme", ""))[:64]
+    if theme and not all(c.isalnum() or c in "-:#" for c in theme):
+        return None
+    out["theme"] = theme
+    nick = rec.get("nicknames") if isinstance(rec.get("nicknames"), dict) else {}
+    out["nicknames"] = {pid(k): clean_name(v) for k, v in list(nick.items())[:50] if clean_name(v)}
+    rate = rec.get("hourlyRate")
+    try:
+        out["hourlyRate"] = round(float(rate), 2) if rate not in (None, "") and 0 < float(rate) < 10_000 else None
+    except (TypeError, ValueError):
+        out["hourlyRate"] = None
+    out["clockStyle"] = rec.get("clockStyle") if rec.get("clockStyle") in CLOCK_STYLES else "android"
+    out["scheduleName"] = clean_name(rec.get("scheduleName"))[:40]
+    return out
 
 
 def clock12(minutes: int) -> str:
@@ -628,7 +769,7 @@ def nice_day(day: str) -> str:
     return f"{d:%a}, {d:%b} {d.day}"
 
 
-def clean_carpool(rec: dict):
+def clean_carpool(rec: dict, users: dict):
     try:
         day = date.fromisoformat(str(rec.get("day")))
     except ValueError:
@@ -636,10 +777,10 @@ def clean_carpool(rec: dict):
     if day > date.today() + timedelta(days=MAX_FUTURE_DAYS):
         return None
     rec = {**rec, "from": pid(rec.get("from"))}
-    if rec.get("from") not in PEOPLE or rec.get("kind") not in ("request", "offer") or rec.get("dir") not in ("to", "from"):
+    if rec.get("from") not in users or rec.get("kind") not in ("request", "offer") or rec.get("dir") not in ("to", "from"):
         return None
     to = rec.get("to")
-    to = sorted({pid(p) for p in to if pid(p) in PEOPLE}) if isinstance(to, list) else []
+    to = sorted({pid(p) for p in to if pid(p) in users}) if isinstance(to, list) else []
     responses = {}
     for who, ans in (rec.get("responses") or {}).items():
         who = pid(who)
@@ -1078,7 +1219,8 @@ def make_handler(store: Store, verbose: bool, push: "PushStore" = None, static: 
 
         def _body(self) -> dict:
             length = int(self.headers.get("Content-Length") or 0)
-            if length <= 0 or length > MAX_BODY:
+            limit = MAX_OCR_BODY if self.path.rstrip("/").endswith("/api/ocr") else MAX_BODY
+            if length <= 0 or length > limit:
                 return {}
             try:
                 data = json.loads(self.rfile.read(length).decode("utf-8"))
@@ -1155,7 +1297,9 @@ def make_handler(store: Store, verbose: bool, push: "PushStore" = None, static: 
                     "ok": True, "app": "schedulezero", "protocol": PROTOCOL_VERSION,
                     "version": VERSION, "serverTime": now_ms(),
                     "web": static is not None, "push": push is not None,
-                    "people": [{"id": k, **v} for k, v in PEOPLE.items()],
+                    "users": store.users_public(),
+                    # Other servers' own addresses (offered to the web app as a backup).
+                    "backups": sorted(store.peer_urls),
                 })
             if url.path == "/api/push/key":
                 if not push:
@@ -1168,7 +1312,7 @@ def make_handler(store: Store, verbose: bool, push: "PushStore" = None, static: 
                 return self._send(200, {"message": msg})
             if url.path == "/api/auth/status":
                 person = pid((q.get("person") or [""])[0])
-                if person not in PEOPLE:
+                if person not in store.users:
                     return self._send(400, {"error": "unknown person"})
                 return self._send(200, {"person": person, "hasPassword": store.has_password(person)})
             if url.path == "/api/state":
@@ -1190,6 +1334,8 @@ def make_handler(store: Store, verbose: bool, push: "PushStore" = None, static: 
                 if not self._peer_ok():
                     return
                 return self._send(200, store.snapshot())
+            if url.path == "/api/users":
+                return self._send(200, {"users": store.users_public(), "serverTime": now_ms()})
             if url.path == "/api/devices":
                 person = self._auth()
                 if not person:
@@ -1206,7 +1352,7 @@ def make_handler(store: Store, verbose: bool, push: "PushStore" = None, static: 
             if url.path in ("/api/auth/setup", "/api/auth/login"):
                 person = pid(body.get("person", ""))
                 password = str(body.get("password", ""))
-                if person not in PEOPLE:
+                if person not in store.users:
                     return self._send(400, {"error": "unknown person"})
                 if url.path.endswith("setup"):
                     if len(password) < MIN_PASSWORD_LEN:
@@ -1228,7 +1374,10 @@ def make_handler(store: Store, verbose: bool, push: "PushStore" = None, static: 
             if url.path == "/api/peer/merge":
                 if not self._peer_ok():
                     return
-                applied = store.merge_all(body.get("people"), body.get("carpools"), body.get("messages"), body.get("prefs"))
+                applied = store.merge_all(body.get("people"), body.get("carpools"), body.get("messages"),
+                                          body.get("prefs"), body.get("users"))
+                if isinstance(body.get("from"), str) and body["from"].startswith(("http://", "https://")):
+                    store.note_peer_url(body["from"][:200])
                 applied += store.merge_passwords(body.get("passwords"))
                 return self._send(200, {"applied": applied, "rev": store.rev})
             if url.path == "/api/carpool":
@@ -1250,6 +1399,30 @@ def make_handler(store: Store, verbose: bool, push: "PushStore" = None, static: 
                 except ValueError as e:
                     return self._send(400, {"error": str(e)})
                 return self._send(200, {"carpool": rec, "rev": store.rev, "serverTime": now_ms()})
+            if url.path == "/api/users/create":
+                try:
+                    uid, token = store.create_user(body.get("name"), body.get("color"), body.get("accent"),
+                                                   str(body.get("password", "")))
+                except ValueError as e:
+                    return self._send(400, {"error": str(e)})
+                self._device(uid, body)
+                return self._send(200, {"id": uid, "token": token, "users": store.users_public()})
+            if url.path == "/api/users/update":
+                person = self._auth()
+                if not person:
+                    return
+                try:
+                    rec = store.update_user(person, {k: body[k] for k in ("name", "color", "accent") if k in body})
+                except ValueError as e:
+                    return self._send(400, {"error": str(e)})
+                return self._send(200, {"user": {"id": person, **rec}, "users": store.users_public()})
+            if url.path == "/api/ocr":
+                person = self._auth()
+                if not person:
+                    return
+                result = read_schedule_photo(str(body.get("image", "")), str(body.get("name", "")),
+                                             str(body.get("week", "")))
+                return self._send(200 if "error" not in result else 422, result)
             if url.path == "/api/prefs":
                 person = self._auth()
                 if not person:
@@ -1319,9 +1492,9 @@ def make_handler(store: Store, verbose: bool, push: "PushStore" = None, static: 
 
 
 def reset_passwords(store: Store, spec: str) -> None:
-    """SZ_RESET_PASSWORDS=kawaii,samuel resets those passwords once, for servers without a shell (TrueNAS):
+    """SZ_RESET_PASSWORDS=Name1,Name2 (names or ids) resets those passwords once, for servers without a shell (TrueNAS):
     set it, save, and it happens on start. It runs again only if the value changes, so it can stay set.
-    Add anything to repeat it, e.g. "kawaii #2". Schedules are kept."""
+    Add anything to repeat it, e.g. "Name #2". Schedules are kept."""
     spec = spec.strip()
     marker = os.path.join(store.dir, "password-resets-done.txt")
     try:
@@ -1332,8 +1505,11 @@ def reset_passwords(store: Store, spec: str) -> None:
         pass
     if not spec:
         return
-    for p in {pid(w.strip().split(" ")[0]) for w in spec.split(",") if w.strip()}:
-        if p in PEOPLE:
+    for w in [w.strip() for w in spec.split(",") if w.strip()]:
+        w = w.split(" #")[0].strip()
+        p = pid(w) if pid(w) in store.users else next(
+            (u for u, r in store.users.items() if r["name"].lower() == w.lower()), pid(w.split(" ")[0]))
+        if p in store.users:
             try:
                 store.reset_password(p)
                 print(f"password reset: {p}", flush=True)
@@ -1341,6 +1517,169 @@ def reset_passwords(store: Store, spec: str) -> None:
                 pass
     with open(marker, "w", encoding="utf-8") as f:
         f.write(spec)
+
+
+# ---------------------------------------------------------------------------------------------
+# Experimental: read a photo of a printed weekly schedule with Tesseract (`tesseract` must be
+# installed; it is in the Docker image). Finds the row with the person's name as printed on the
+# schedule, the dates in the header, and the times under each date.
+# ---------------------------------------------------------------------------------------------
+
+import re as _re
+import subprocess
+
+MONTHS = {m: i + 1 for i, m in enumerate(["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"])}
+WEEKDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+OFF_WORDS = {"off", "rdo", "x", "vac", "vacation", "pto", "req", "requested", "-", "--", "—"}
+
+
+def _tesseract_words(image_bytes: bytes):
+    """Words with boxes: [{"text", "x", "y", "w", "h", "line"}]."""
+    try:
+        r = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "6", "tsv"], input=image_bytes,
+                           capture_output=True, timeout=60)
+    except FileNotFoundError:
+        raise RuntimeError("This server can't read photos yet (Tesseract isn't installed).")
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("Reading the photo took too long.")
+    words = []
+    for row in r.stdout.decode("utf-8", "replace").splitlines()[1:]:
+        f = row.split("\t")
+        if len(f) < 12 or not f[11].strip():
+            continue
+        try:
+            x, y, w, h = int(f[6]), int(f[7]), int(f[8]), int(f[9])
+        except ValueError:
+            continue
+        words.append({"text": f[11].strip(), "x": x, "y": y, "w": w, "h": h, "line": (f[2], f[3], f[4])})
+    return words
+
+
+def _date_from(text: str, year: int):
+    t = text.lower().strip(".,")
+    m = _re.fullmatch(r"(\d{1,2})[/\-.](\d{1,2})(?:[/\-.](\d{2,4}))?", t)
+    if m:
+        mo, d = int(m.group(1)), int(m.group(2))
+        y = int(m.group(3)) if m.group(3) else year
+        y = y + 2000 if y < 100 else y
+        try:
+            return date(y, mo, d)
+        except ValueError:
+            return None
+    return None
+
+
+def _parse_shift(text: str):
+    """"4p-12a", "4:00 PM - 12:30 AM", "16:00-24:00", "1600-0030", "4-12" -> (start, end) in
+    work-day minutes, "off", or None."""
+    t = text.lower().replace(" ", "").replace("–", "-").replace("—", "-").replace("to", "-")
+    if t.strip(".") in OFF_WORDS or t.startswith("off"):
+        return "off"
+    m = _re.search(r"(\d{1,2})(?::?(\d{2}))?([ap]m?)?-(\d{1,2})(?::?(\d{2}))?([ap]m?)?", t)
+    if not m:
+        return None
+
+    def to_min(h, mi, ap, is_end):
+        h, mi = int(h), int(mi or 0)
+        if h > 24 and mi == 0 and len(str(h)) >= 3:  # "1600"
+            h, mi = h // 100, h % 100
+        if ap:
+            h = h % 12 + (12 if ap.startswith("p") else 0)
+        elif h < 12:
+            h += 12  # shifts run noon..2 AM: a bare "4" means 4 PM
+        total = h * 60 + mi
+        return total
+
+    start = to_min(m.group(1), m.group(2), m.group(3), False)
+    end = to_min(m.group(4), m.group(5), m.group(6), True)
+    if m.group(6) and m.group(6).startswith("a") or end <= start:
+        end += 24 * 60 if end < start or end <= 12 * 60 else 0
+    if end <= start:
+        end += 24 * 60
+    if not (WORK_MIN <= start < end <= WORK_MAX):
+        return None
+    return start, end
+
+
+def parse_schedule_words(words, name: str, week_hint: date):
+    """The core of the photo import, separate from Tesseract so it can be tested."""
+    name_parts = [p for p in _re.split(r"[\s,]+", name.lower()) if len(p) >= 2]
+    lines = {}
+    for w in words:
+        lines.setdefault(w["line"], []).append(w)
+    rows = sorted(lines.values(), key=lambda ws: min(w["y"] for w in ws))
+    # 1. Date header: words that are dates (or weekday names), with their x position.
+    year = week_hint.year
+    cols = []
+    for ws in rows:
+        found = [(w["x"] + w["w"] / 2, _date_from(w["text"], year)) for w in ws]
+        found = [(x, d) for x, d in found if d]
+        if len(found) >= 3:
+            cols = found
+            header_y = min(w["y"] for w in ws)
+            break
+    if not cols:
+        for ws in rows:
+            found = [(w["x"] + w["w"] / 2, w["text"].lower()[:3]) for w in ws if w["text"].lower()[:3] in WEEKDAYS]
+            if len(found) >= 3:
+                monday = week_hint - timedelta(days=week_hint.weekday())
+                cols = [(x, monday + timedelta(days=WEEKDAYS.index(d))) for x, d in found]
+                header_y = min(w["y"] for w in ws)
+                break
+    if not cols:
+        return {"error": "Couldn't find the dates on the schedule. Try a sharper, straight-on photo."}
+    # 2. The row with the name.
+    best, best_score = None, 0
+    for ws in rows:
+        text = " ".join(w["text"].lower() for w in ws)
+        score = sum(1 for p in name_parts if p in text)
+        if score > best_score:
+            best, best_score = ws, score
+    if not best:
+        return {"error": f"Couldn't find \"{name}\" on the schedule. Check it's spelled like on the paper."}
+    row_y = min(w["y"] for w in best)
+    row_h = max(w["h"] for w in best)
+    # 3. Under each date: the words of that row (and a wrapped second line) nearest to that column.
+    near = [w for ws in rows for w in ws if row_y - row_h * 0.6 <= w["y"] <= row_y + row_h * 1.8 and w["y"] > header_y]
+    cols.sort()
+    by_col = {d: [] for _, d in cols}
+    for w in near:
+        cx = w["x"] + w["w"] / 2
+        if cx < cols[0][0] - (cols[1][0] - cols[0][0]) * 0.6 if len(cols) > 1 else False:
+            continue  # the name column
+        x, d = min(cols, key=lambda c: abs(c[0] - cx))
+        by_col[d].append(w)
+    days = {}
+    for d, ws in by_col.items():
+        text = " ".join(w["text"] for w in sorted(ws, key=lambda w: (w["y"] // max(row_h, 1), w["x"])))
+        parsed = _parse_shift(text) if text else None
+        if parsed == "off":
+            days[d.isoformat()] = {"type": "off", "text": text}
+        elif parsed:
+            days[d.isoformat()] = {"type": "work", "start": parsed[0], "end": parsed[1], "text": text}
+        else:
+            days[d.isoformat()] = {"type": "unknown", "text": text}
+    return {"days": days, "row": " ".join(w["text"] for w in best)}
+
+
+def read_schedule_photo(image_b64: str, name: str, week: str) -> dict:
+    if not name.strip():
+        return {"error": "Enter your name as it's printed on the schedule."}
+    try:
+        image = base64.b64decode(image_b64.split(",")[-1], validate=False)
+    except (ValueError, TypeError):
+        return {"error": "That photo couldn't be read."}
+    try:
+        week_hint = date.fromisoformat(week) if week else date.today() + timedelta(days=7)
+    except ValueError:
+        week_hint = date.today() + timedelta(days=7)
+    try:
+        words = _tesseract_words(image)
+    except RuntimeError as e:
+        return {"error": str(e)}
+    if not words:
+        return {"error": "No text found in the photo. Try a sharper, straight-on photo."}
+    return parse_schedule_words(words, name, week_hint)
 
 
 def peer_sync_loop(store: Store, peers, key: str, interval: float, verbose: bool) -> None:
@@ -1351,10 +1690,14 @@ def peer_sync_loop(store: Store, peers, key: str, interval: float, verbose: bool
                 req = Request(base.rstrip("/") + "/api/peer/state", headers={"X-Peer-Key": key})
                 with urlopen(req, timeout=15) as r:
                     theirs = json.loads(r.read().decode("utf-8"))
-                store.merge_all(theirs.get("people"), theirs.get("carpools"), theirs.get("messages"), theirs.get("prefs"))
+                store.merge_all(theirs.get("people"), theirs.get("carpools"), theirs.get("messages"),
+                                theirs.get("prefs"), theirs.get("users"))
                 store.merge_passwords(theirs.get("passwords"))
                 snap = store.snapshot()
-                mine = json.dumps({k: snap[k] for k in ("people", "carpools", "messages", "passwords", "prefs")}).encode("utf-8")
+                body = {k: snap[k] for k in ("people", "carpools", "messages", "passwords", "prefs", "users")}
+                if os.environ.get("SZ_PUBLIC_URL"):
+                    body["from"] = os.environ["SZ_PUBLIC_URL"]
+                mine = json.dumps(body).encode("utf-8")
                 req = Request(base.rstrip("/") + "/api/peer/merge", data=mine, method="POST",
                               headers={"X-Peer-Key": key, "Content-Type": "application/json"})
                 with urlopen(req, timeout=15) as r:
@@ -1384,8 +1727,11 @@ def main():
     if args.reset_password:
         st = Store(args.data)
         who = pid(args.reset_password)
-        if who not in PEOPLE:
-            sys.exit("unknown person: " + args.reset_password)
+        if who not in st.users:
+            match = [u for u, r in st.users.items() if r["name"].lower() == args.reset_password.lower()]
+            if not match:
+                sys.exit("unknown person: " + args.reset_password)
+            who = match[0]
         st.reset_password(who)
         print(f"Password for {who} reset. Their devices will ask for a new one.")
         return

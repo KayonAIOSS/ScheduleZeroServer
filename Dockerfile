@@ -9,7 +9,7 @@ RUN rustup target add wasm32-unknown-unknown \
     | tar -xz -C /usr/local/bin
 WORKDIR /src
 COPY client/web/ .
-# The app lives at https://pciememorycontroller.com/ScheduleZero/
+# The app lives under /ScheduleZero/ (e.g. https://example.com/ScheduleZero/)
 RUN trunk build --release --public-url /ScheduleZero/
 
 # 2. Run it: Python standard library only, same server as debian-server.

@@ -8,7 +8,7 @@ Type=simple
 User=schedulezero
 Environment=SZ_PORT=8787
 Environment=SZ_DATA=/var/lib/schedulezero
-# Accept https://debian-server.<tailnet>.ts.net/ScheduleZero/... as well as plain paths.
+# Accept https://<host>/ScheduleZero/... as well as plain paths.
 Environment=SZ_BASE_PATH=/ScheduleZero
 # SZ_PEERS / SZ_PEER_KEY for server-to-server sync live here (created by install.sh):
 EnvironmentFile=-/etc/schedulezero.env

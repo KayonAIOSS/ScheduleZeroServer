@@ -1,24 +1,24 @@
-# ScheduleZero sync protocol (v1)
+# ScheduleZero sync protocol (v2)
 
 Plain HTTP + JSON, so the Android app, the web app, or anything else can talk to the same server.
-Traffic to the main server runs over Tailscale (WireGuard-encrypted), so the Android app uses plain
-`http://` there. The web app (ScheduleZeroWeb) is served by a server itself and only talks to the
-server it was loaded from.
+Clients have a main and a backup server and fall back to the backup when the main one can't be
+reached. Servers sync everything with each other (see below), including accounts, passwords and
+login tokens, so one sign-in works on both. For every kind of data the most recent change wins.
 
-Default servers: main `http://100.93.228.123:8787` (the `debian-server` Tailscale node), backup
-`https://pciememorycontroller.com`. Clients try the main server first and fall back to the backup.
-Servers sync everything with each other (see below), including passwords and login tokens, so one
-sign-in works on both. For every kind of data the most recent change wins.
+## Accounts
 
-## People
+Accounts live on the server (no names in the code). Anyone can create one from the app:
 
-Exactly three accounts. IDs are lowercase and fixed:
+| Method | Path | Auth | Purpose |
+|---|---|---|---|
+| GET  | `/api/users` | – | `{"users":[{"id","name","color","accent","hasPassword"}]}` |
+| POST | `/api/users/create` | – | `{"name","color","accent","password"}` → `{"id","token","users"}`. `400` with a readable `error`. |
+| POST | `/api/users/update` | Bearer | Your own `{"name"?, "color"?, "accent"?}` → `{"user","users"}` |
 
-| id       | name   | dot color |
-|----------|--------|-----------|
-| `samuel`   | Samuel   | red `#E53935` |
-| `autism` | Autism | blue `#1E88E5` |
-| `kawaii`   | Kawaii   | purple `#9C4DFF` |
+`color` is `#RRGGBB` with at least one channel at `FF` (bright colours: red, cyan, white…). `accent`
+(the small inner circle) can be any colour, black included; it defaults to `color`. Names are unique
+(any case), up to 24 characters. Ids look like `u3f9a01c2b4`. `hasPassword` false means the password
+was reset (or its file deleted): the app asks that person to set a new one.
 
 One person can use any number of devices. Each install generates a random device ID and sends it in
 `X-Device-Id` (plus optional `X-Device-Name`, `X-Platform`: `android` / `web`).
@@ -43,21 +43,21 @@ offline uploads later but keeps its original time, so it never overwrites a late
 another device. Uploads with `updated` more than 2 minutes in the server's future are clamped to
 the server's current time, so a phone with a wrong clock can't win forever.
 
-Reminders, theme and other settings are per-device and never synced.
+Reminders and similar device settings are per-device. Account-wide preferences use `/api/prefs` (below).
 
 ## Endpoints
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
-| GET  | `/api/ping` | – | Health check, people list. |
-| GET  | `/api/auth/status?person=kawaii` | – | `{"person":"kawaii","hasPassword":true}` |
+| GET  | `/api/ping` | – | Health check, `users`, `version`, and `backups` (other servers' own addresses, for the web app's backup). |
+| GET  | `/api/auth/status?person=ID` | – | `{"person":"ID","hasPassword":true}` |
 | POST | `/api/auth/setup` | – | First-time password. Body `{"person","password","deviceId","deviceName","platform"}` → `{"token"}`. `409` if a password already exists. Min length 4. |
 | POST | `/api/auth/login` | – | Same body → `{"token"}`. `401` wrong password, `404` no password set (go to setup). |
 | GET  | `/api/state?since=REV&wait=25` | Bearer | Long-poll. Returns immediately with the full state if the server's `rev` > `since`, otherwise waits up to `wait` seconds (max 25) and returns `{"rev":N,"unchanged":true}`. Use `since=-1&wait=0` for a one-shot fetch. |
 | POST | `/api/schedule` | Bearer | Upload your own days: `{"days":{"2026-11-25":{...entry...}}}` → `{"applied":n,"rev":N}`. You can only write the person your token belongs to. |
 | GET  | `/api/devices` | Bearer | Your own devices and when they were last seen. |
 
-Auth header: `Authorization: Bearer <token>`. Tokens look like `kawaii.<random>`.
+Auth header: `Authorization: Bearer <token>`. Tokens look like `<id>.<random>`.
 
 Full state:
 
@@ -65,11 +65,10 @@ Full state:
 {
   "rev": 42,
   "serverTime": 1795725900000,
-  "you": "kawaii",
+  "you": "u3f9a01c2b4",
   "people": {
-    "samuel":   {"2026-11-25": {"type": "work", "start": 960, "end": 1440, "updated": 1795725900000}},
-    "autism": {},
-    "kawaii":   {"2026-11-25": {"type": "off", "updated": 1795725900000}}
+    "u3f9a01c2b4": {"2026-11-25": {"type": "work", "start": 960, "end": 1440, "updated": 1795725900000}},
+    "u8c21d0e7aa": {"2026-11-25": {"type": "off", "updated": 1795725900000}}
   }
 }
 ```
@@ -85,12 +84,31 @@ carpools in `/api/state` (`"carpools": [...]`); each device also gets its person
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
-| POST | `/api/carpool` | Bearer | `{"action":"create","kind":"request"\|"offer","day","dir":"to"\|"from","to":["samuel",...],"note"}` |
+| POST | `/api/carpool` | Bearer | `{"action":"create","kind":"request"\|"offer","day","dir":"to"\|"from","to":["<id>",...],"note"}` |
 | POST | `/api/carpool` | Bearer | `{"action":"respond","id","answer":"yes"\|"no"}`, only by a person it was sent to; can be changed later |
 | POST | `/api/carpool` | Bearer | `{"action":"cancel","id"}`, only by the sender |
 | POST | `/api/inbox/read` | Bearer | `{"ids":[...]}` or `{"all":true}` |
 
-Carpool: `{"id","from","kind","day","dir","to":[...],"note","created","cancelled":ms|0,"responses":{"samuel":{"answer":"yes","at":ms}}}`.
+Each person can have at most 3 open requests/offers (not cancelled, today or later), and only one
+per day and direction; a 4th or a duplicate gets `400` with a readable `error`.
+
+## Preferences (follow the account)
+
+`POST /api/prefs` (Bearer) with the whole object; `/api/state` returns yours as `prefs`. The most
+recent `updated` wins, across devices and servers.
+
+```json
+{"updated": 1795725900000, "theme": "midnight:purple:material", "nicknames": {"<id>": "Sam"},
+ "hourlyRate": 18.5, "clockStyle": "android", "scheduleName": "K. Smith"}
+```
+
+## Schedule photo (experimental)
+
+`POST /api/ocr` (Bearer) `{"image": base64 JPEG/PNG, "name": "name as printed", "week": "YYYY-MM-DD"}`
+→ `{"days": {"YYYY-MM-DD": {"type":"work","start","end","text"} | {"type":"off"} | {"type":"unknown"}}}`
+or `{"error"}`. Needs Tesseract on the server. The app shows the result for checking before saving.
+
+Carpool: `{"id","from","kind","day","dir","to":[...],"note","created","cancelled":ms|0,"responses":{"<id>":{"answer":"yes","at":ms}}}`.
 Each create, answer and cancel makes inbox messages for the other people involved:
 `{"id","to","from","kind":"carpool-new|carpool-answer|carpool-cancel","carpool","title","body","created","read":ms|0}`.
 Devices notify about new unread messages. Android does it on sync; the web app gets a web push from
@@ -99,7 +117,7 @@ Servers merge carpools (answers per person, newest wins) and messages (read = la
 
 ## Web address prefix
 
-The web container runs under `https://pciememorycontroller.com/ScheduleZero` (`SZ_BASE_PATH`). The server
+The web container runs under a path such as `https://example.com/ScheduleZero` (`SZ_BASE_PATH`). The server
 accepts paths with or without that prefix, so it works whether or not the reverse proxy strips it.
 API responses allow any origin (CORS), so the web app can use another server as its backup.
 

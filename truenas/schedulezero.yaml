@@ -3,7 +3,7 @@
 # Install: Apps -> Discover Apps -> ⋮ (top right) -> Install via YAML. Name it "schedulezero",
 # paste this whole file, put the shared key in SZ_PEER_KEY, then Save.
 #
-# The app is served at https://pciememorycontroller.com/ScheduleZero/ (point the reverse proxy's
+# The app is served at https://<your domain>/ScheduleZero/ (point the reverse proxy's
 # /ScheduleZero path at this machine's port 10119; stripping the prefix or not both work). The same
 # address is the Android app's backup server.
 #

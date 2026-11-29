@@ -1,6 +1,7 @@
 # ScheduleZero server
 
-Runs on `debian-server` (Tailscale `100.93.228.123`), port `8787`. Python 3 standard library only.
+Runs as a systemd service on Debian/Ubuntu, port `8787` (Python 3 standard library only), or in
+Docker (see the repo's `Dockerfile` / `truenas/`).
 
 ## Install / update (on debian-server)
 
@@ -23,7 +24,7 @@ Try it without installing: `python3 schedulezero_server.py --port 8787 --data ./
 |---|---|
 | Status | `systemctl status schedulezero` |
 | Logs (quiet by design) | `journalctl -u schedulezero -f` |
-| **Reset someone's password** | `sudo -u schedulezero python3 /opt/schedulezero/schedulezero_server.py --data /var/lib/schedulezero --reset-password kawaii` (or `samuel` / `autism`). Applies to both servers. |
+| **Reset someone's password** | `sudo -u schedulezero python3 /opt/schedulezero/schedulezero_server.py --data /var/lib/schedulezero --reset-password NAME`. Applies to both servers. |
 | See who's signed in where | `sudo cat /var/lib/schedulezero/devices.json` |
 | Back up everything | `sudo tar czf sz-backup.tgz -C /var/lib schedulezero` |
 
@@ -35,24 +36,13 @@ shows up as an error. It keeps the newest copy of everyone's schedule and serves
 
 Using `--verbose` logs every request (for debugging only).
 
-## Backup server (friend's TrueNAS at pciememorycontroller.com)
+## Two servers
 
-The apps have a **main** and a **backup** server (Settings > Account & sync, with a "Swap main and
-backup" button). They use the main one and fall back to the backup automatically when the main is
-unreachable. The servers keep each other in sync, so it doesn't matter which one a phone talks to.
+Run two servers (for example one at home and one in Docker on a NAS) and they keep each other in
+sync: accounts, passwords, schedules, carpools, inbox and preferences, newest change wins.
 
-- `install.sh` creates `/etc/schedulezero.env` with `SZ_PEERS=https://pciememorycontroller.com` and a
-  random `SZ_PEER_KEY`. debian-server pulls from and pushes to the NAS every 20 seconds. Until the
-  NAS is set up, that fails silently.
-- The NAS needs the **same** `SZ_PEER_KEY`. Read it with `sudo cat /etc/schedulezero.env` and send it privately.
-- NAS setup: `truenas/docker-compose.yml` (TrueNAS SCALE > Apps > Custom App > Install via YAML),
-  plus a reverse proxy giving `https://pciememorycontroller.com` an HTTPS certificate in front of port 8787.
-  The server can also do HTTPS itself with `SZ_CERT` / `SZ_KEY` (PEM files).
-- Passwords and logins sync between the servers: set or reset a password on either one and it
-  applies to both (the most recent change wins).
-  If one server's password is reset, only that server asks again.
-
-See `PROTOCOL.md` for the API. The Android app (`app/`) and the web app (GitHub KayonAIOSS/ScheduleZeroWeb, local `ios/` folder) both follow it.
-
-The same server file runs on the TrueNAS inside the web app's container, where it also serves the web app
-(any non-/api path) and sends web-push reminders. Without a `web/` folder next to it, it stays sync-only.
+- In `/etc/schedulezero.env` on one of them set `SZ_PEERS` to the other's address, and `SZ_PEER_KEY`
+  to the same secret on both. Only one side needs `SZ_PEERS`.
+- `SZ_PUBLIC_URL`: this server's own address. It is sent to the other server, which offers it to its
+  web app as the backup server.
+- Deleting a password file by hand counts as a reset and spreads to the other server.

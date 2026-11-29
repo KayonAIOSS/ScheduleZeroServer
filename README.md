@@ -4,7 +4,7 @@
 
 The ScheduleZero app for iPhones, computers and any browser: **Rust compiled to WebAssembly**, with
 the same features as the Android app. It comes in one container together with the sync server, for
-the TrueNAS at **https://pciememorycontroller.com**.
+a NAS or any Docker host.
 
 - **Phones:** layout tuned for iPhone, which installs it with Safari → Share → Add to Home Screen.
   It opens full screen with no App Store, no SideStore and no 7-day expiry. Android keeps its own app.
