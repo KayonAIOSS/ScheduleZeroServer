@@ -647,14 +647,16 @@ class AccountTests(unittest.TestCase):
     def test_prefs_carry_nicknames_rate_and_clock(self):
         a = TStore(self.dirs[0])
         a.set_prefs("cat", {"updated": 5, "theme": "midnight:purple:material", "nicknames": {"ann": " Sam  "},
-                               "hourlyRate": "18.5", "clockStyle": "ios", "scheduleName": "K. Smith"})
+                               "hourlyRate": "18.5", "taxRate": "12.25", "clockStyle": "ios", "scheduleName": "K. Smith"})
         p = a.snapshot("cat")["prefs"]
+        self.assertEqual(p["taxRate"], 12.2)
         self.assertEqual(p["nicknames"], {"ann": "Sam"})
         self.assertEqual(p["hourlyRate"], 18.5)
         self.assertEqual(p["clockStyle"], "ios")
         self.assertEqual(p["scheduleName"], "K. Smith")
         a.set_prefs("cat", {"updated": 6, "clockStyle": "nonsense"})
         self.assertEqual(a.snapshot("cat")["prefs"]["clockStyle"], "android")
+        self.assertIsNone(a.snapshot("cat")["prefs"]["taxRate"])
 
     def test_api_create_user_and_ping_lists_users_and_backups(self):
         st = sz.Store(self.dirs[0])

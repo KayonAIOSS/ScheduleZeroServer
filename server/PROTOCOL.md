@@ -99,7 +99,7 @@ recent `updated` wins, across devices and servers.
 
 ```json
 {"updated": 1795725900000, "theme": "midnight:purple:material", "nicknames": {"<id>": "Sam"},
- "hourlyRate": 18.5, "clockStyle": "android", "scheduleName": "K. Smith"}
+ "hourlyRate": 18.5, "taxRate": 15, "clockStyle": "android", "scheduleName": "K. Smith"}
 ```
 
 ## Schedule photo (experimental)

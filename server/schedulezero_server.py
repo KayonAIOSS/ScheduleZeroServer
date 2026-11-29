@@ -55,7 +55,7 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, unquote, urlparse
 from urllib.request import Request, urlopen
 
-VERSION = "3.1.0"
+VERSION = "3.2.0"
 
 def pid(person) -> str:
     """A user id from a request."""
@@ -939,7 +939,7 @@ def clean_debt(rec):
 
 
 def clean_prefs(rec):
-    """Per-account preferences: theme, nicknames for other people, pay rate, clock style, the name
+    """Per-account preferences: theme, nicknames for other people, pay rate and rough tax share, clock style, the name
     as printed on schedules (for the photo import)."""
     if not isinstance(rec, dict):
         return None
@@ -958,6 +958,11 @@ def clean_prefs(rec):
         out["hourlyRate"] = round(float(rate), 2) if rate not in (None, "") and 0 < float(rate) < 10_000 else None
     except (TypeError, ValueError):
         out["hourlyRate"] = None
+    tax = rec.get("taxRate")
+    try:
+        out["taxRate"] = round(float(tax), 1) if tax not in (None, "") and 0 <= float(tax) <= 70 else None
+    except (TypeError, ValueError):
+        out["taxRate"] = None
     out["clockStyle"] = rec.get("clockStyle") if rec.get("clockStyle") in CLOCK_STYLES else "android"
     out["scheduleName"] = clean_name(rec.get("scheduleName"))[:40]
     return out
