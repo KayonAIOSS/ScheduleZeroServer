@@ -55,7 +55,7 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, unquote, urlparse
 from urllib.request import Request, urlopen
 
-VERSION = "3.0.0"
+VERSION = "3.1.0"
 
 def pid(person) -> str:
     """A user id from a request."""
@@ -98,7 +98,11 @@ MESSAGE_KEEP_DAYS = 60
 INBOX_LIMIT = 100
 DIR_WORDS = {"to": "to work", "from": "home from work"}
 BASE_PATH = ""  # e.g. "/ScheduleZero"; set from SZ_BASE_PATH in main()
-WORK_MIN, WORK_MAX = 12 * 60, 26 * 60   # noon .. 2 AM next day, in work-day minutes
+WORK_MIN, WORK_MAX = 5 * 60, 26 * 60   # 5 AM .. 2 AM next day, in work-day minutes
+# The phrase that confirms "reset all data" unless the owner picks another one at setup. It isn't a
+# secret: the owner's app shows it, and typing it is the "are you sure?".
+DEFAULT_RESET_PHRASE = "IWantToDeleteAllData"
+DEBT_KEEP_DAYS = 400
 
 
 def now_ms() -> int:
@@ -167,6 +171,15 @@ class Store:
         self.prefs = {u: rec for u, rec in dict(raw.get("prefs", {})).items() if u in self.users and isinstance(rec, dict)}
         # Addresses other servers announced for themselves (offered to web apps as a backup).
         self.peer_urls = dict(raw.get("peerUrls", {}))
+        # Server-wide settings: {"owner": account id, "resetPhrase": ..., "updated": ms}. The owner
+        # is the first account made on the server; only they can reset all data.
+        self.server = dict(raw.get("server") or {})
+        # When all data was last reset (ms). Anything older from a peer or a device is ignored.
+        self.reset_at = int(raw.get("resetAt", 0) or 0)
+        # Money owed between people: {id: record}, see clean_debt.
+        self.debts = {d: rec for d, rec in dict(raw.get("debts", {})).items() if clean_debt(rec)}
+        # Other servers (from SZ_PEERS) and the shared key, set by main(); used to pass on a reset.
+        self.peers, self.peer_key = [], ""
         self.devices = read_json(self.dev_path, {})
         # Password files this server has seen, so deleting one by hand counts as a reset.
         self.known_pw = read_json(os.path.join(self.pw_dir, ".known.json"), {})
@@ -188,11 +201,15 @@ class Store:
         old = now_ms() - MESSAGE_KEEP_DAYS * 86_400_000
         for mid in [m for m, msg in self.messages.items() if int(msg.get("created", 0)) < old]:
             del self.messages[mid]
+        gone = now_ms() - DEBT_KEEP_DAYS * 86_400_000
+        for did in [d for d, rec in self.debts.items() if rec.get("deleted") and int(rec["deleted"]) < gone]:
+            del self.debts[did]
 
     def _save_schedules(self) -> None:
         atomic_write_json(self.sched_path, {"rev": self.rev, "users": self.users, "people": self.people,
                                             "carpools": self.carpools, "messages": self.messages,
-                                            "prefs": self.prefs, "peerUrls": self.peer_urls})
+                                            "prefs": self.prefs, "peerUrls": self.peer_urls,
+                                            "server": self.server, "resetAt": self.reset_at, "debts": self.debts})
 
     def _changed(self) -> None:
         """Call with the lock held after any change: new revision, save, wake long-polls."""
@@ -210,15 +227,19 @@ class Store:
             "people": {p: dict(days) for p, days in self.people.items()},
             "carpools": sorted(self.carpools.values(), key=lambda c: (c.get("day", ""), c.get("created", 0))),
         }
+        out["resetAt"] = self.reset_at
         if person is None:
             out["users"] = dict(self.users)
             out["prefs"] = dict(self.prefs)
             out["messages"] = list(self.messages.values())
             out["passwords"] = self.password_records()
+            out["server"] = dict(self.server)
+            out["debts"] = list(self.debts.values())
         else:
-            mine = [m for m in self.messages.values() if m.get("to") == person]
+            mine = [m for m in self.messages.values() if m.get("to") == person and not m.get("dismissed")]
             out["inbox"] = sorted(mine, key=lambda m: -int(m.get("created", 0)))[:INBOX_LIMIT]
             out["prefs"] = self.prefs.get(person, {})
+            out["debts"] = self.debts_for(person)
         return out
 
     def wait_for_change(self, since: int, wait: float, person: str = None) -> dict:
@@ -248,6 +269,8 @@ class Store:
                     continue
                 if from_device and clean["updated"] > limit:
                     clean["updated"] = now_ms()
+                if clean["updated"] <= self.reset_at:
+                    continue  # made before all data was reset
                 current = days.get(day)
                 if current is None or clean["updated"] > int(current.get("updated", 0)):
                     days[day] = clean
@@ -256,10 +279,26 @@ class Store:
                 self._changed()
         return applied
 
-    def merge_all(self, people: dict, carpools=None, messages=None, prefs=None, users=None) -> int:
+    def merge_all(self, people: dict, carpools=None, messages=None, prefs=None, users=None,
+                  server=None, debts=None, reset_at=None) -> int:
         """Peer sync: accounts, schedules, carpools, preferences and inbox messages from another server.
-        For each item the most recent change wins."""
+        For each item the most recent change wins. A newer "reset all data" on the other server
+        resets this one too."""
         total = 0
+        try:
+            reset_at = int(reset_at or 0)
+        except (TypeError, ValueError):
+            reset_at = 0
+        if reset_at > self.reset_at:
+            self.wipe(reset_at)
+            total += 1
+        with self.cond:
+            n = self._merge_server(server)
+            for rec in debts if isinstance(debts, list) else []:
+                n += self._merge_debt(rec)
+            if n:
+                self._changed()
+            total += n
         if isinstance(users, dict):
             with self.cond:
                 n = sum(self._merge_user(pid(uid), u) for uid, u in users.items())
@@ -295,7 +334,7 @@ class Store:
         if person not in self.users:
             return 0
         clean = clean_prefs(rec)
-        if clean is None or clean["updated"] <= int(self.prefs.get(person, {}).get("updated", 0)):
+        if clean is None or clean["updated"] <= max(self.reset_at, int(self.prefs.get(person, {}).get("updated", 0))):
             return 0
         self.prefs[person] = clean
         return 1
@@ -304,8 +343,14 @@ class Store:
 
     def users_public(self) -> list:
         """Everyone's name, colours and whether they have a password (for pickers and dots)."""
-        return [{"id": u, **{k: rec[k] for k in ("name", "color", "accent")}, "hasPassword": self.has_password(u)}
-                for u, rec in sorted(self.users.items(), key=lambda x: (x[1].get("created", 0), x[0]))]
+        owner = self.server.get("owner")
+        out = []
+        for u, rec in sorted(self.users.items(), key=lambda x: (x[1].get("created", 0), x[0])):
+            item = {"id": u, **{k: rec[k] for k in ("name", "color", "accent")}, "hasPassword": self.has_password(u)}
+            if u == owner:
+                item["owner"] = True  # may reset all data (the apps don't show it, they just allow it)
+            out.append(item)
+        return out
 
     def note_peer_url(self, url: str) -> None:
         """Another server told us its own address: offer it to web apps as their backup."""
@@ -321,6 +366,8 @@ class Store:
         clean = clean_user(rec)
         if not uid or clean is None or clean["updated"] <= int(self.users.get(uid, {}).get("updated", 0)):
             return 0
+        if clean["updated"] <= self.reset_at:
+            return 0
         self.users[uid] = clean
         self.people.setdefault(uid, {})
         return 1
@@ -328,10 +375,14 @@ class Store:
     def _name_taken(self, name: str, except_id: str = None) -> bool:
         return any(u != except_id and r["name"].lower() == name.lower() for u, r in self.users.items())
 
-    def create_user(self, name, color, accent, password: str):
-        """A new account with its password. Returns (id, token)."""
+    def create_user(self, name, color, accent, password: str, reset_phrase=None):
+        """A new account with its password. Returns (id, token). The first account on an empty
+        server is its owner, and sets the phrase that confirms "reset all data"."""
         name, color = clean_name(name), parse_color(color, main=True)
         accent = parse_color(accent) or color
+        phrase = str(reset_phrase or "").strip() or DEFAULT_RESET_PHRASE
+        if len(phrase) > 80:
+            raise ValueError("Keep the reset password under 80 characters.")
         if not name:
             raise ValueError("Pick a name.")
         if not color:
@@ -342,8 +393,11 @@ class Store:
             if self._name_taken(name):
                 raise ValueError("Someone already has that name.")
             uid = "u" + secrets.token_hex(5)
+            first = not self.users
             self.users[uid] = {"name": name, "color": color, "accent": accent, "created": now_ms(), "updated": now_ms()}
             self.people[uid] = {}
+            if first:
+                self.server = {"owner": uid, "resetPhrase": phrase, "updated": now_ms()}
             self._changed()
         return uid, self.set_password(uid, password)
 
@@ -371,6 +425,133 @@ class Store:
             self.users[uid] = cur
             self._changed()
             return cur
+
+    # ---------- owner and "reset all data" ----------
+
+    def is_owner(self, person: str) -> bool:
+        return bool(person) and self.server.get("owner") == person
+
+    def reset_phrase(self) -> str:
+        return str(self.server.get("resetPhrase") or DEFAULT_RESET_PHRASE)
+
+    def set_owner(self, who: str) -> str:
+        """Makes an existing account the owner (setup on servers from before owners existed)."""
+        with self.cond:
+            uid = pid(who)
+            if uid not in self.users:
+                match = [u for u, r in self.users.items() if r["name"].lower() == str(who).strip().lower()]
+                if not match:
+                    raise ValueError("unknown person: " + str(who))
+                uid = match[0]
+            if self.server.get("owner") != uid:
+                self.server = {"owner": uid, "resetPhrase": self.reset_phrase(), "updated": now_ms()}
+                self._changed()
+            return uid
+
+    def _merge_server(self, rec) -> int:
+        if not isinstance(rec, dict):
+            return 0
+        try:
+            updated = int(rec.get("updated", 0))
+        except (TypeError, ValueError):
+            return 0
+        if updated <= max(self.reset_at, int(self.server.get("updated", 0) or 0)):
+            return 0
+        self.server = {"owner": pid(rec.get("owner") or ""), "resetPhrase": str(rec.get("resetPhrase") or "")[:80],
+                       "updated": updated}
+        return 1
+
+    def wipe(self, at: int = None) -> None:
+        """Deletes everything: accounts, schedules, carpools, messages, debts, passwords and devices.
+        Data from before `at` that a peer or a device sends later is ignored."""
+        with self.cond:
+            self.reset_at = max(int(at or now_ms()), self.reset_at)
+            self.users, self.people, self.carpools, self.messages = {}, {}, {}, {}
+            self.prefs, self.debts, self.server = {}, {}, {}
+            for f in os.listdir(self.pw_dir):
+                if f.endswith(".json"):
+                    try:
+                        os.remove(os.path.join(self.pw_dir, f))
+                    except OSError:
+                        pass
+            self.known_pw = {}
+            self.devices = {}
+            atomic_write_json(self.dev_path, self.devices)
+            self._changed()
+
+    def reset_all(self, person: str, phrase: str) -> int:
+        """The owner resets every server. Returns the reset time (passed on to the peers)."""
+        if not self.is_owner(person):
+            raise PermissionError("Only the server's main account can reset all data.")
+        if phrase != self.reset_phrase():
+            raise ValueError("That isn't the reset password. It's case-sensitive.")
+        at = now_ms()
+        self.wipe(at)
+        return at
+
+    # ---------- debts ----------
+    #
+    # Money owed between people. Whoever adds it ("by") and the other person ("with", if they have
+    # an account) both see it and either can mark it paid. `dir` is from the adder's side: "owe" =
+    # the adder owes, "owed" = the adder is owed. Someone without an account goes in `name` and only
+    # the adder sees it. The most recent change to a debt wins.
+
+    def debts_for(self, person: str) -> list:
+        mine = [d for d in self.debts.values()
+                if not d.get("deleted") and (d.get("by") == person or d.get("with") == person)]
+        return sorted(mine, key=lambda d: -int(d.get("created", 0)))
+
+    def _merge_debt(self, rec) -> int:
+        clean = clean_debt(rec)
+        if clean is None or clean["updated"] <= self.reset_at:
+            return 0
+        cur = self.debts.get(clean["id"])
+        if cur is not None and clean["updated"] <= int(cur.get("updated", 0)):
+            return 0
+        self.debts[clean["id"]] = clean
+        return 1
+
+    def debt_save(self, person: str, rec: dict) -> dict:
+        """Adds or changes a debt from a device. Only the two people in it may change it."""
+        with self.cond:
+            rec = dict(rec or {})
+            cur = self.debts.get(str(rec.get("id") or ""))
+            if cur is None:
+                rec["id"] = "d" + secrets.token_hex(8)
+                rec["by"] = person
+                rec["created"] = now_ms()
+            else:
+                if person not in (cur.get("by"), cur.get("with")):
+                    raise PermissionError("That isn't your debt.")
+                rec = {**cur, **{k: rec[k] for k in ("amount", "note", "paid", "deleted", "dir", "name") if k in rec}}
+                if person != cur.get("by"):
+                    # The other person may only mark it paid / unpaid.
+                    rec = {**cur, "paid": rec.get("paid", cur.get("paid", 0))}
+            w = pid(rec.get("with") or "")
+            if w and (w not in self.users or w == rec["by"]):
+                raise ValueError("Pick someone else.")
+            rec["with"] = w
+            rec["updated"] = max(now_ms(), int((cur or {}).get("updated", 0)) + 1)
+            clean = clean_debt(rec)
+            if clean is None:
+                raise ValueError("Enter an amount between $0.01 and $99,999.")
+            self.debts[clean["id"]] = clean
+            self._changed()
+            return clean
+
+    def dismiss_messages(self, person: str, ids) -> int:
+        """Removes read messages from this person's inbox for good (on every server)."""
+        n = 0
+        with self.cond:
+            for m in self.messages.values():
+                if m.get("to") == person and m["id"] in ids and not m.get("dismissed"):
+                    m["dismissed"] = now_ms()
+                    if not m.get("read"):
+                        m["read"] = m["dismissed"]
+                    n += 1
+            if n:
+                self._changed()
+        return n
 
     def set_prefs(self, person: str, rec: dict) -> dict:
         """From a device. Its time can't be in the future (same rule as schedule edits)."""
@@ -400,7 +581,7 @@ class Store:
         cur = self.carpools.get(rec["id"])
         if cur is None:
             clean = clean_carpool(rec, self.users)
-            if clean is None:
+            if clean is None or int(clean.get("created", 0) or 0) <= self.reset_at:
                 return 0
             self.carpools[clean["id"]] = clean
             return 1
@@ -428,14 +609,19 @@ class Store:
             return 0, False
         cur = self.messages.get(msg["id"])
         if cur is None:
-            keep = {k: msg.get(k) for k in ("id", "to", "from", "kind", "carpool", "title", "body", "created", "read")}
+            if int(msg.get("created") or 0) <= self.reset_at:
+                return 0, False
+            keep = {k: msg.get(k) for k in ("id", "to", "from", "kind", "carpool", "title", "body", "created", "read", "dismissed")}
             keep["read"] = int(keep.get("read") or 0)
+            keep["dismissed"] = int(keep.get("dismissed") or 0)
             self.messages[msg["id"]] = keep
-            return 1, True
-        if int(msg.get("read") or 0) > int(cur.get("read") or 0):
-            cur["read"] = int(msg["read"])
-            return 1, False
-        return 0, False
+            return 1, not keep["dismissed"]
+        changed = 0
+        for k in ("read", "dismissed"):
+            if int(msg.get(k) or 0) > int(cur.get(k) or 0):
+                cur[k] = int(msg[k])
+                changed = 1
+        return changed, False
 
     def _announce(self, msgs) -> None:
         """Hands fresh, unread messages to the notifier (web push). Old history from a first peer
@@ -659,6 +845,8 @@ class Store:
                 if clean["hash"] and not isinstance(clean["salt"], str):
                     continue
                 cur = self._pw(person)
+                if inc_changed <= self.reset_at:
+                    continue
                 if cur is None or inc_changed > int(cur.get("changed", 0)):
                     self._write_pw(person, clean)
                     n += 1
@@ -728,6 +916,24 @@ def clean_user(rec):
 
 
 CLOCK_STYLES = ("android", "ios")
+
+
+def clean_debt(rec):
+    """A debt record from a device, a peer or disk, or None if it doesn't make sense."""
+    if not isinstance(rec, dict) or not isinstance(rec.get("id"), str) or not rec["id"]:
+        return None
+    try:
+        amount = round(float(rec.get("amount")), 2)
+        out = {"id": rec["id"][:40], "by": pid(rec.get("by") or ""), "with": pid(rec.get("with") or ""),
+               "name": clean_name(rec.get("name"))[:40], "dir": "owe" if rec.get("dir") == "owe" else "owed",
+               "amount": amount, "note": " ".join(str(rec.get("note") or "").split())[:140],
+               "created": int(rec.get("created", 0) or 0), "updated": int(rec.get("updated", 0) or 0),
+               "paid": int(rec.get("paid", 0) or 0), "deleted": int(rec.get("deleted", 0) or 0)}
+    except (TypeError, ValueError):
+        return None
+    if not out["by"] or not (0 < amount < 100_000) or (not out["with"] and not out["name"]):
+        return None
+    return out
 
 
 def clean_prefs(rec):
@@ -1335,7 +1541,15 @@ def make_handler(store: Store, verbose: bool, push: "PushStore" = None, static: 
                     return
                 return self._send(200, store.snapshot())
             if url.path == "/api/users":
-                return self._send(200, {"users": store.users_public(), "serverTime": now_ms()})
+                return self._send(200, {"users": store.users_public(), "serverTime": now_ms(),
+                                        "setup": not store.users})
+            if url.path == "/api/admin/reset-phrase":
+                person = self._auth()
+                if not person:
+                    return
+                if not store.is_owner(person):
+                    return self._send(403, {"error": "Only the server's main account can see this."})
+                return self._send(200, {"phrase": store.reset_phrase()})
             if url.path == "/api/devices":
                 person = self._auth()
                 if not person:
@@ -1375,7 +1589,8 @@ def make_handler(store: Store, verbose: bool, push: "PushStore" = None, static: 
                 if not self._peer_ok():
                     return
                 applied = store.merge_all(body.get("people"), body.get("carpools"), body.get("messages"),
-                                          body.get("prefs"), body.get("users"))
+                                          body.get("prefs"), body.get("users"), body.get("server"),
+                                          body.get("debts"), body.get("resetAt"))
                 if isinstance(body.get("from"), str) and body["from"].startswith(("http://", "https://")):
                     store.note_peer_url(body["from"][:200])
                 applied += store.merge_passwords(body.get("passwords"))
@@ -1402,7 +1617,7 @@ def make_handler(store: Store, verbose: bool, push: "PushStore" = None, static: 
             if url.path == "/api/users/create":
                 try:
                     uid, token = store.create_user(body.get("name"), body.get("color"), body.get("accent"),
-                                                   str(body.get("password", "")))
+                                                   str(body.get("password", "")), body.get("resetPhrase"))
                 except ValueError as e:
                     return self._send(400, {"error": str(e)})
                 self._device(uid, body)
@@ -1423,6 +1638,45 @@ def make_handler(store: Store, verbose: bool, push: "PushStore" = None, static: 
                 result = read_schedule_photo(str(body.get("image", "")), str(body.get("name", "")),
                                              str(body.get("week", "")))
                 return self._send(200 if "error" not in result else 422, result)
+            if url.path == "/api/peer/reset":
+                if not self._peer_ok():
+                    return
+                try:
+                    at = int(body.get("resetAt", 0))
+                except (TypeError, ValueError):
+                    at = 0
+                if at > store.reset_at:
+                    store.wipe(at)
+                return self._send(200, {"resetAt": store.reset_at})
+            if url.path == "/api/admin/reset":
+                person = self._auth()
+                if not person:
+                    return
+                try:
+                    at = store.reset_all(person, str(body.get("phrase", "")))
+                except PermissionError as e:
+                    return self._send(403, {"error": str(e)})
+                except ValueError as e:
+                    return self._send(400, {"error": str(e)})
+                peers = tell_peers_reset(store, at)
+                return self._send(200, {"resetAt": at, "peers": peers})
+            if url.path == "/api/inbox/dismiss":
+                person = self._auth()
+                if not person:
+                    return
+                ids = [str(i) for i in (body.get("ids") or [])]
+                return self._send(200, {"dismissed": store.dismiss_messages(person, ids), "rev": store.rev})
+            if url.path == "/api/debts":
+                person = self._auth()
+                if not person:
+                    return
+                try:
+                    rec = store.debt_save(person, body.get("debt") or {})
+                except PermissionError as e:
+                    return self._send(403, {"error": str(e)})
+                except ValueError as e:
+                    return self._send(400, {"error": str(e)})
+                return self._send(200, {"debt": rec, "rev": store.rev})
             if url.path == "/api/prefs":
                 person = self._auth()
                 if not person:
@@ -1521,23 +1775,29 @@ def reset_passwords(store: Store, spec: str) -> None:
 
 # ---------------------------------------------------------------------------------------------
 # Experimental: read a photo of a printed weekly schedule with Tesseract (`tesseract` must be
-# installed; it is in the Docker image). Finds the row with the person's name as printed on the
-# schedule, the dates in the header, and the times under each date.
+# installed; it is in the Docker image). Built around grid timesheets: a name column, one column
+# per day, cells like "5:00PM - 10:00PM (4.5)" or "--". Light grey headers often don't survive
+# OCR, so the days come from the grid itself (the columns of shift cells) plus a "Start Date"
+# line or the header dates when they can be read. Names are matched loosely (OCR garbles them).
 # ---------------------------------------------------------------------------------------------
 
+import difflib
 import re as _re
 import subprocess
 
 MONTHS = {m: i + 1 for i, m in enumerate(["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"])}
 WEEKDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
-OFF_WORDS = {"off", "rdo", "x", "vac", "vacation", "pto", "req", "requested", "-", "--", "—"}
+OFF_WORDS = {"off", "rdo", "x", "vac", "vacation", "pto", "req", "requested", "-", "--", "—", "closed"}
+_TIME_RE = _re.compile(r"\d{1,2}(:\d{2})?\s*([ap]\.?m?\.?)?", _re.I)
+_HOURS_RE = _re.compile(r"\((\d{1,2}(?:[.,]\d{1,2})?)\)")
+_DASHY = set("-–—=_~|.,:;'\"`")
 
 
-def _tesseract_words(image_bytes: bytes):
+def _tesseract_words(image_bytes: bytes, psm: str = "6", threshold: str = "2"):
     """Words with boxes: [{"text", "x", "y", "w", "h", "line"}]."""
     try:
-        r = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "6", "tsv"], input=image_bytes,
-                           capture_output=True, timeout=60)
+        r = subprocess.run(["tesseract", "stdin", "stdout", "--psm", psm, "-c", "thresholding_method=" + threshold, "tsv"],
+                           input=image_bytes, capture_output=True, timeout=90)
     except FileNotFoundError:
         raise RuntimeError("This server can't read photos yet (Tesseract isn't installed).")
     except subprocess.TimeoutExpired:
@@ -1551,7 +1811,7 @@ def _tesseract_words(image_bytes: bytes):
             x, y, w, h = int(f[6]), int(f[7]), int(f[8]), int(f[9])
         except ValueError:
             continue
-        words.append({"text": f[11].strip(), "x": x, "y": y, "w": w, "h": h, "line": (f[2], f[3], f[4])})
+        words.append({"text": f[11].strip(), "x": x, "y": y, "w": w, "h": h, "line": (psm, threshold, f[2], f[3], f[4])})
     return words
 
 
@@ -1569,31 +1829,70 @@ def _date_from(text: str, year: int):
     return None
 
 
+def _fix_time_token(t: str) -> str:
+    """Common OCR slips in times: "14:30AM"/"40:00AM" (a 1 read as 4), "10:008M" (A read as 8)."""
+    t = _re.sub(r"(\d:\d\d)8m", r"\1am", t)
+    t = _re.sub(r"(\d:\d\d)[5s]m", r"\1am", t)
+
+    def one(m):
+        s = m.group(0)
+        if int(m.group(1)) > 12:
+            if s[0] == "4":
+                return "1" + s[1:]
+            if s[1] == "4":
+                return s[0] + "1" + s[2:]
+        return s
+    return _re.sub(r"(\d{2}):\d\d[ap]", one, t)
+
+
 def _parse_shift(text: str):
-    """"4p-12a", "4:00 PM - 12:30 AM", "16:00-24:00", "1600-0030", "4-12" -> (start, end) in
-    work-day minutes, "off", or None."""
-    t = text.lower().replace(" ", "").replace("–", "-").replace("—", "-").replace("to", "-")
-    if t.strip(".") in OFF_WORDS or t.startswith("off"):
+    """"4p-12a", "4:00 PM - 12:30 AM", "16:00-24:00", "1600-0030", "5-10", "11-4" -> (start, end)
+    in work-day minutes, "off", or None."""
+    t = text.lower().replace(" ", "").replace("to", "-")
+    t = _HOURS_RE.sub("", t)
+    t = _re.sub(r"[–—=«»~]+", "-", t)
+    t = _fix_time_token(t)
+    if t.strip(".") in OFF_WORDS or t.startswith("off") or (t and set(t) <= _DASHY):
         return "off"
-    m = _re.search(r"(\d{1,2})(?::?(\d{2}))?([ap]m?)?-(\d{1,2})(?::?(\d{2}))?([ap]m?)?", t)
+    if not _re.search(r"\d", t):
+        return "off"  # dashes and specks the OCR turned into letters
+    m = _re.search(r"(\d{1,4})(?::?(\d{2}))?([ap])?m?\.?-+(\d{1,4})(?::?(\d{2}))?([ap])?m?", t)
+    if not m:  # the dash got lost: "5:00pm12:30am"
+        m = _re.search(r"(\d{1,2}):(\d{2})([ap])m?\W*(\d{1,2}):(\d{2})([ap])m?", t)
     if not m:
         return None
 
-    def to_min(h, mi, ap, is_end):
+    def split(h, mi):
         h, mi = int(h), int(mi or 0)
-        if h > 24 and mi == 0 and len(str(h)) >= 3:  # "1600"
+        if h >= 100 and mi == 0:  # "1600"
             h, mi = h // 100, h % 100
-        if ap:
-            h = h % 12 + (12 if ap.startswith("p") else 0)
-        elif h < 12:
-            h += 12  # shifts run noon..2 AM: a bare "4" means 4 PM
-        total = h * 60 + mi
-        return total
+        return h, mi
 
-    start = to_min(m.group(1), m.group(2), m.group(3), False)
-    end = to_min(m.group(4), m.group(5), m.group(6), True)
-    if m.group(6) and m.group(6).startswith("a") or end <= start:
-        end += 24 * 60 if end < start or end <= 12 * 60 else 0
+    sh, sm = split(m.group(1), m.group(2))
+    eh, em = split(m.group(4), m.group(5))
+    sap, eap = m.group(3), m.group(6)
+    if sh > 24 or eh > 24 or sm > 59 or em > 59:
+        return None
+
+    def to24(h, ap):
+        return h % 12 + (12 if ap == "p" else 0)
+
+    if sh > 12 or eh > 12:  # 24-hour clock
+        start, end = sh * 60 + sm, eh * 60 + em
+    else:
+        if not sap and not eap:
+            # Bare hours. "11-4" / "10:30-5": morning to afternoon. "5-10" / "4-12": afternoon on.
+            if 5 <= sh <= 11 and (eh < sh or eh == 12):
+                sap, eap = "a", "p"
+            else:
+                sap = eap = "p"
+                if eh == 12 or eh < sh:
+                    eap = "a"
+        elif not sap:
+            sap = eap if to24(sh, eap) * 60 + sm < to24(eh, eap) * 60 + em else ("a" if eap == "p" else "p")
+        elif not eap:
+            eap = sap if to24(eh, sap) * 60 + em > to24(sh, sap) * 60 + sm else ("a" if sap == "p" else "p")
+        start, end = to24(sh, sap) * 60 + sm, to24(eh, eap) * 60 + em
     if end <= start:
         end += 24 * 60
     if not (WORK_MIN <= start < end <= WORK_MAX):
@@ -1601,65 +1900,184 @@ def _parse_shift(text: str):
     return start, end
 
 
-def parse_schedule_words(words, name: str, week_hint: date):
-    """The core of the photo import, separate from Tesseract so it can be tested."""
-    name_parts = [p for p in _re.split(r"[\s,]+", name.lower()) if len(p) >= 2]
+def _norm(s: str) -> str:
+    return _re.sub(r"[^a-z]", "", s.lower())
+
+
+def _name_score(name: str, row_words) -> float:
+    """How well the start of a row reads as `name` (0..1), forgiving OCR mistakes."""
+    lead = []
+    for w in row_words:
+        if _re.search(r"\d", w["text"]):
+            break
+        lead.append(w["text"])
+        if len(lead) >= 4:
+            break
+    if not lead:
+        return 0.0
+    want = [_norm(p) for p in _re.split(r"[\s,]+", name) if _norm(p)]
+    got = [_norm(x) for x in lead if _norm(x)]
+    if not want or not got:
+        return 0.0
+    whole = difflib.SequenceMatcher(None, "".join(want), "".join(got)).ratio()
+    parts = sum(max(difflib.SequenceMatcher(None, p, g).ratio() for g in got) for p in want) / len(want)
+    return max(whole, parts)
+
+
+def _rows(words):
     lines = {}
     for w in words:
         lines.setdefault(w["line"], []).append(w)
-    rows = sorted(lines.values(), key=lambda ws: min(w["y"] for w in ws))
-    # 1. Date header: words that are dates (or weekday names), with their x position.
+    rows = [sorted(ws, key=lambda w: w["x"]) for ws in lines.values()]
+    return sorted(rows, key=lambda ws: min(w["y"] for w in ws))
+
+
+def _band(words, rows, row):
+    """Every word on the same printed row as `row` (photos are a little tilted, and Tesseract
+    sometimes puts a row's name and its times on different lines)."""
+    def yc(w):
+        return w["y"] + w["h"] / 2
+    slopes = []
+    for ws in rows:
+        if len(ws) >= 5 and ws[-1]["x"] - ws[0]["x"] > 1000:
+            n = len(ws)
+            mx = sum(w["x"] for w in ws) / n
+            my = sum(yc(w) for w in ws) / n
+            var = sum((w["x"] - mx) ** 2 for w in ws)
+            if var:
+                slopes.append(sum((w["x"] - mx) * (yc(w) - my) for w in ws) / var)
+    slope = sorted(slopes)[len(slopes) // 2] if slopes else 0.0
+    ys = sorted(sum(yc(w) for w in ws) / len(ws) for ws in rows if len(ws) >= 5)
+    gaps = sorted(b - a for a, b in zip(ys, ys[1:]) if b - a > 25)
+    pitch = gaps[len(gaps) // 2] if gaps else 80
+    x0, y0 = row[0]["x"], yc(row[0])
+    band = [w for w in words if w in row or abs(yc(w) - (y0 + slope * (w["x"] - x0))) < pitch * 0.5]
+    if len(_cells(sorted(band, key=lambda w: w["x"]))) < 2:
+        # The name sits off its row's line: take the nearest line of times that has no name of its own.
+        def off(ws):
+            return abs(sum(yc(w) - slope * (w["x"] - x0) for w in ws) / len(ws) - y0)
+        near = [ws for ws in rows if ws is not row and len(_cells(ws)) >= 2 and off(ws) < pitch * 0.9
+                and not any(c.isalpha() and len(c) > 2 for c in [ws[0]["text"]])]
+        if near:
+            band += [w for w in min(near, key=off) if w not in band]
+    return sorted(band, key=lambda w: w["x"])
+
+
+def _cells(row):
+    """Shift cells in a row: [(centre x, text)], each ending at an hours count like "(4.5)", or a
+    time range written without one."""
+    out, cur = [], []
+    for w in row:
+        if _re.search(r"\d", w["text"]) or w["text"] in ("-", "–", "—") or cur:
+            cur.append(w)
+        if _HOURS_RE.search(w["text"]):
+            if any(_re.search(r"\d:\d\d", c["text"]) for c in cur):
+                out.append(((cur[0]["x"] + cur[-1]["x"] + cur[-1]["w"]) / 2, " ".join(c["text"] for c in cur)))
+            cur = []
+        elif cur and not _re.search(r"[\d:apm-]", w["text"].lower()):
+            cur = []
+    return out
+
+
+def _columns(rows, header):
+    """Centre x of each day column (Monday first) and the column spacing."""
+    xs = sorted(x for r in rows for x, _ in _cells(r))
+    if header:  # dates read from the header
+        return [x for x, _ in header], None
+    if len(xs) < 3:
+        return [], None
+    clusters = [[xs[0]]]
+    for x in xs[1:]:
+        if x - clusters[-1][-1] < 120:
+            clusters[-1].append(x)
+        else:
+            clusters.append([x])
+    clusters = [c for c in clusters if len(c) >= 2] or clusters
+    centres = [sum(c) / len(c) for c in clusters]
+    if len(centres) < 2:
+        return centres, None
+    diffs = [b - a for a, b in zip(centres, centres[1:])]
+    d_min = min(diffs)
+    pitch = sorted(d / max(1, round(d / d_min)) for d in diffs)[len(diffs) // 2]
+    first = centres[0]
+    return [first + i * pitch for i in range(7)], pitch
+
+
+def _week_start(words, week_hint: date) -> date:
+    """Monday of the week on the sheet: a "Start Date: Monday, November 23, 2026" line, else the
+    week the app asked about."""
+    text = " ".join(w["text"] for w in sorted(words, key=lambda w: (w["line"], w["x"])))
+    m = _re.search(r"(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2}),?\s+(\d{4})", text.lower())
+    if m:
+        try:
+            d = date(int(m.group(3)), MONTHS[m.group(1)], int(m.group(2)))
+            return d - timedelta(days=d.weekday())
+        except ValueError:
+            pass
+    m = _re.search(r"start\w*\s*date\W+(\d{1,2}/\d{1,2}/\d{2,4})", text.lower())
+    if m:
+        d = _date_from(m.group(1), week_hint.year)
+        if d:
+            return d - timedelta(days=d.weekday())
+    return week_hint - timedelta(days=week_hint.weekday())
+
+
+def parse_schedule_words(words, name: str, week_hint: date):
+    """The core of the photo import, separate from Tesseract so it can be tested."""
+    if not _norm(name):
+        return {"error": "Enter your name as it's printed on the schedule."}
+    rows = _rows(words)
     year = week_hint.year
-    cols = []
+    # Header dates, when the OCR could read them.
+    header = []
     for ws in rows:
         found = [(w["x"] + w["w"] / 2, _date_from(w["text"], year)) for w in ws]
         found = [(x, d) for x, d in found if d]
-        if len(found) >= 3:
-            cols = found
-            header_y = min(w["y"] for w in ws)
+        if len(found) >= 4:
+            header = found
             break
-    if not cols:
+    monday = header[0][1] - timedelta(days=header[0][1].weekday()) if header else _week_start(words, week_hint)
+    if not header:  # weekday names instead of dates
         for ws in rows:
             found = [(w["x"] + w["w"] / 2, w["text"].lower()[:3]) for w in ws if w["text"].lower()[:3] in WEEKDAYS]
             if len(found) >= 3:
-                monday = week_hint - timedelta(days=week_hint.weekday())
-                cols = [(x, monday + timedelta(days=WEEKDAYS.index(d))) for x, d in found]
-                header_y = min(w["y"] for w in ws)
+                header = [(x, monday + timedelta(days=WEEKDAYS.index(d))) for x, d in found]
                 break
+    cols, pitch = _columns(rows, header)
     if not cols:
-        return {"error": "Couldn't find the dates on the schedule. Try a sharper, straight-on photo."}
-    # 2. The row with the name.
-    best, best_score = None, 0
+        return {"error": "Couldn't find the days on the schedule. Try a sharper, straight-on photo of the whole week."}
+    if pitch is None:
+        pitch = (cols[-1] - cols[0]) / max(1, len(cols) - 1) if len(cols) > 1 else 400
+    dates = [d for _, d in header] if header else [monday + timedelta(days=i) for i in range(len(cols))]
+    # The row with the name.
+    best, best_score = None, 0.0
     for ws in rows:
-        text = " ".join(w["text"].lower() for w in ws)
-        score = sum(1 for p in name_parts if p in text)
-        if score > best_score:
-            best, best_score = ws, score
-    if not best:
+        sc = _name_score(name, ws)
+        if sc > best_score:
+            best, best_score = ws, sc
+    if not best or best_score < 0.6:
         return {"error": f"Couldn't find \"{name}\" on the schedule. Check it's spelled like on the paper."}
-    row_y = min(w["y"] for w in best)
-    row_h = max(w["h"] for w in best)
-    # 3. Under each date: the words of that row (and a wrapped second line) nearest to that column.
-    near = [w for ws in rows for w in ws if row_y - row_h * 0.6 <= w["y"] <= row_y + row_h * 1.8 and w["y"] > header_y]
-    cols.sort()
-    by_col = {d: [] for _, d in cols}
-    for w in near:
-        cx = w["x"] + w["w"] / 2
-        if cx < cols[0][0] - (cols[1][0] - cols[0][0]) * 0.6 if len(cols) > 1 else False:
-            continue  # the name column
-        x, d = min(cols, key=lambda c: abs(c[0] - cx))
-        by_col[d].append(w)
+    best = _band(words, rows, best)
+    # Each day: the words of that row under the day's column.
+    first_day_x = cols[0] - pitch / 2
     days = {}
-    for d, ws in by_col.items():
-        text = " ".join(w["text"] for w in sorted(ws, key=lambda w: (w["y"] // max(row_h, 1), w["x"])))
-        parsed = _parse_shift(text) if text else None
+    for cx, d in zip(cols, dates):
+        ws = [w for w in best if abs(w["x"] + w["w"] / 2 - cx) < pitch * 0.55 and w["x"] + w["w"] > first_day_x]
+        # A cell that ran into the next column ("5:30PM-12:30AM(6.5)") still starts in this one.
+        ws += [w for w in best if w not in ws and cx - pitch / 2 <= w["x"] < cx and len(w["text"]) > 12]
+        ws.sort(key=lambda w: w["x"])
+        text = " ".join(w["text"] for w in ws).strip()
+        # Specks between the times often come out as short words ("SS", "RES"): leave those out.
+        core = " ".join(w["text"] for w in ws if _re.search(r"[\d\-–—=]", w["text"])
+                        or _re.fullmatch(r"[ap]\.?m\.?", w["text"].lower()))
+        parsed = (_parse_shift(core) if core else None) or (_parse_shift(text) if text else "off")
         if parsed == "off":
-            days[d.isoformat()] = {"type": "off", "text": text}
+            days[d.isoformat()] = {"type": "off", "text": text or "blank"}
         elif parsed:
             days[d.isoformat()] = {"type": "work", "start": parsed[0], "end": parsed[1], "text": text}
         else:
             days[d.isoformat()] = {"type": "unknown", "text": text}
-    return {"days": days, "row": " ".join(w["text"] for w in best)}
+    return {"days": days, "row": " ".join(w["text"] for w in best), "score": round(best_score, 2)}
 
 
 def read_schedule_photo(image_b64: str, name: str, week: str) -> dict:
@@ -1673,13 +2091,43 @@ def read_schedule_photo(image_b64: str, name: str, week: str) -> dict:
         week_hint = date.fromisoformat(week) if week else date.today() + timedelta(days=7)
     except ValueError:
         week_hint = date.today() + timedelta(days=7)
-    try:
-        words = _tesseract_words(image)
-    except RuntimeError as e:
-        return {"error": str(e)}
-    if not words:
-        return {"error": "No text found in the photo. Try a sharper, straight-on photo."}
-    return parse_schedule_words(words, name, week_hint)
+    # Reading modes see different parts of a photo well: use whichever finds the name best.
+    best, err = None, None
+    for psm, threshold in (("6", "2"), ("4", "2"), ("6", "0")):
+        if best and best["score"] >= 0.9 and all(d["type"] != "unknown" for d in best["days"].values()):
+            break
+        try:
+            words = _tesseract_words(image, psm, threshold)
+        except RuntimeError as e:
+            return {"error": str(e)}
+        if not words:
+            continue
+        r = parse_schedule_words(words, name, week_hint)
+        if "error" in r:
+            err = err or r
+            continue
+        worked = sum(1 for d in r["days"].values() if d["type"] != "unknown")
+        if best is None or (r["score"], worked) > (best["score"], sum(1 for d in best["days"].values() if d["type"] != "unknown")):
+            best = r
+    if best:
+        return best
+    return err or {"error": "No text found in the photo. Try a sharper, straight-on photo."}
+
+
+def tell_peers_reset(store: Store, at: int) -> dict:
+    """Passes "reset all data" on to the other servers right away. One that can't be reached
+    resets itself on the next sync (it sees the newer reset time)."""
+    out = {}
+    for base in store.peers:
+        try:
+            req = Request(base.rstrip("/") + "/api/peer/reset", data=json.dumps({"resetAt": at}).encode("utf-8"),
+                          method="POST", headers={"X-Peer-Key": store.peer_key, "Content-Type": "application/json"})
+            with urlopen(req, timeout=10) as r:
+                r.read()
+            out[base] = True
+        except Exception:
+            out[base] = False
+    return out
 
 
 def peer_sync_loop(store: Store, peers, key: str, interval: float, verbose: bool) -> None:
@@ -1691,10 +2139,12 @@ def peer_sync_loop(store: Store, peers, key: str, interval: float, verbose: bool
                 with urlopen(req, timeout=15) as r:
                     theirs = json.loads(r.read().decode("utf-8"))
                 store.merge_all(theirs.get("people"), theirs.get("carpools"), theirs.get("messages"),
-                                theirs.get("prefs"), theirs.get("users"))
+                                theirs.get("prefs"), theirs.get("users"), theirs.get("server"),
+                                theirs.get("debts"), theirs.get("resetAt"))
                 store.merge_passwords(theirs.get("passwords"))
                 snap = store.snapshot()
-                body = {k: snap[k] for k in ("people", "carpools", "messages", "passwords", "prefs", "users")}
+                body = {k: snap[k] for k in ("people", "carpools", "messages", "passwords", "prefs", "users",
+                                             "server", "debts", "resetAt")}
                 if os.environ.get("SZ_PUBLIC_URL"):
                     body["from"] = os.environ["SZ_PUBLIC_URL"]
                 mine = json.dumps(body).encode("utf-8")
@@ -1720,9 +2170,17 @@ def main():
                     help="folder with the built web app (served at /). Missing folder = sync-only server")
     ap.add_argument("--base", default=os.environ.get("SZ_BASE_PATH", ""),
                     help="web address prefix, e.g. /ScheduleZero (works whether or not the proxy strips it)")
+    ap.add_argument("--set-owner", metavar="PERSON", help="make PERSON the main account (may reset all data) and exit")
     ap.add_argument("--reset-password", metavar="PERSON",
                     help="forget PERSON's password (on every server after the next sync) and exit")
     args = ap.parse_args()
+
+    if args.set_owner:
+        try:
+            print("Owner:", Store(args.data).set_owner(args.set_owner))
+        except ValueError as e:
+            sys.exit(str(e))
+        return
 
     if args.reset_password:
         st = Store(args.data)
@@ -1757,6 +2215,13 @@ def main():
 
     peers = [p.strip() for p in os.environ.get("SZ_PEERS", "").split(",") if p.strip()]
     peer_key = os.environ.get("SZ_PEER_KEY", "")
+    store.peers, store.peer_key = (peers, peer_key) if peer_key else ([], "")
+    # Servers from before owners existed: SZ_OWNER names the account that may reset all data.
+    if os.environ.get("SZ_OWNER") and not store.server.get("owner"):
+        try:
+            store.set_owner(os.environ["SZ_OWNER"])
+        except ValueError as e:
+            sys.stderr.write(str(e) + "\n")
     if peers and peer_key:
         interval = float(os.environ.get("SZ_PEER_INTERVAL", "20"))
         threading.Thread(target=peer_sync_loop, args=(store, peers, peer_key, interval, args.verbose), daemon=True).start()

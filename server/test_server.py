@@ -720,6 +720,121 @@ class ScheduleReaderTests(unittest.TestCase):
         self.assertEqual(sorted(d), ["2026-11-30", "2026-12-01", "2026-12-02"])
         self.assertEqual((d["2026-12-02"]["start"], d["2026-12-02"]["end"]), (1080, 1560))
 
+    def test_grid_timesheet_without_readable_headers(self):
+        # Like a printed weekly timesheet whose grey date header didn't survive OCR: the days come
+        # from the columns of shift cells and the "Start Date" line. Names are made up.
+        def cell(x, start, end, hrs):
+            return [(start, x), ("-", x + 120), (end, x + 150), ("(%s)" % hrs, x + 300)]
+        rows = [
+            [("Start", 10), ("Date:", 80), ("Monday,", 160), ("November", 260), ("23,", 380), ("2026", 430)],
+            [("Ann", 10), ("Example", 80)] + cell(400, "5:00PM", "10:00PM", "4.5") + cell(840, "5:00PM", "10:00PM", "5")
+            + [("--", 1350)] + cell(2160, "4:30PM", "12:30AM", "7.5"),
+            [("Ben", 10), ("Sample", 80)] + cell(400, "11:30AM", "5:00PM", "5") + cell(840, "14:30AM", "5:00PM", "5")
+            + cell(1280, "11:00AM", "5:00PM", "5.5") + [("--", 1800), ("=", 2200)] + cell(2600, "11:00AM", "5:00PM", "5.5")
+            + cell(3040, "11:30AM", "5:30PM", "5.5"),
+            [("Cat", 10), ("Demo", 80), ("--", 500)] + cell(840, "3:00PM", "9:00PM", "6") + [("eee", 1400)],
+        ]
+        r = sz.parse_schedule_words(self.words(rows), "Ben Sampel", date(2026, 11, 30))
+        d = r["days"]
+        self.assertEqual(sorted(d)[0], "2026-11-23")
+        self.assertEqual((d["2026-11-23"]["start"], d["2026-11-23"]["end"]), (690, 1020))  # 11:30 AM - 5 PM
+        self.assertEqual(d["2026-11-24"]["start"], 690)  # "14:30AM" is a misread 11:30
+        self.assertEqual(d["2026-11-26"]["type"], "off")
+        self.assertEqual(d["2026-11-27"]["type"], "off")
+        self.assertEqual((d["2026-11-29"]["start"], d["2026-11-29"]["end"]), (690, 1050))
+        ann = sz.parse_schedule_words(self.words(rows), "Ann Example", date(2026, 11, 30))["days"]
+        self.assertEqual((ann["2026-11-27"]["start"], ann["2026-11-27"]["end"]), (990, 1470))
+        cat = sz.parse_schedule_words(self.words(rows), "cat demo", date(2026, 11, 30))["days"]
+        self.assertEqual(cat["2026-11-23"]["type"], "off")
+        self.assertEqual(cat["2026-11-25"]["type"], "off")  # specks read as letters
+
+    def test_shift_text(self):
+        self.assertEqual(sz._parse_shift("5-10"), (1020, 1320))
+        self.assertEqual(sz._parse_shift("11-4"), (660, 960))
+        self.assertEqual(sz._parse_shift("10:30-5"), (630, 1020))
+        self.assertEqual(sz._parse_shift("6:00AM - 4:00PM (10)"), (360, 960))
+        self.assertEqual(sz._parse_shift("5:00PM 12:30AM"), (1020, 1470))
+        self.assertEqual(sz._parse_shift("11:00AM = 5:00PM (5.5)"), (660, 1020))
+        self.assertEqual(sz._parse_shift("--"), "off")
+        self.assertIsNone(sz._parse_shift("1:00AM-4:00AM"))
+
+
+class ResetTests(unittest.TestCase):
+    def test_first_account_owns_the_server_and_can_reset_everything(self):
+        with tempfile.TemporaryDirectory() as d:
+            st = sz.Store(d)
+            owner, tok = st.create_user("Ann", "#FF0000", None, "pass1", "Wipe It")
+            other, _ = st.create_user("Ben", "#00FFFF", None, "pass2", "ignored")
+            pub = {u["id"]: u for u in st.users_public()}
+            self.assertTrue(pub[owner].get("owner"))
+            self.assertNotIn("owner", pub[other])
+            self.assertEqual(st.reset_phrase(), "Wipe It")
+            with self.assertRaises(PermissionError):
+                st.reset_all(other, "Wipe It")
+            with self.assertRaises(ValueError):
+                st.reset_all(owner, "wipe it")  # case-sensitive
+            st.merge_days(owner, {"2026-11-30": {"type": "work", "start": 960, "end": 1440, "updated": sz.now_ms()}})
+            old_days = dict(st.people[owner])
+            at = st.reset_all(owner, "Wipe It")
+            self.assertEqual(st.users, {})
+            self.assertIsNone(st.person_for_token(tok))
+            # A peer or a phone that missed the reset can't bring old data back.
+            st.merge_all({owner: old_days}, users={owner: {"name": "Ann", "color": "#FF0000", "accent": "#FF0000",
+                                                         "created": at - 5, "updated": at - 5}})
+            self.assertEqual(st.users, {})
+            # Setup again: the next first account is the new owner, default phrase.
+            again, _ = st.create_user("Cat", "#00FF00", None, "pass3")
+            self.assertTrue(st.is_owner(again))
+            self.assertEqual(st.reset_phrase(), sz.DEFAULT_RESET_PHRASE)
+
+    def test_a_reset_on_one_server_reaches_the_other(self):
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+            one, two = sz.Store(a), sz.Store(b)
+            owner, _ = one.create_user("Ann", "#FF0000", None, "pass1")
+            snap = one.snapshot()
+            two.merge_all(snap["people"], users=snap["users"], server=snap["server"], reset_at=snap["resetAt"])
+            self.assertTrue(two.is_owner(owner))
+            at = one.reset_all(owner, sz.DEFAULT_RESET_PHRASE)
+            snap = one.snapshot()
+            two.merge_all(snap["people"], users=snap["users"], server=snap["server"], reset_at=snap["resetAt"])
+            self.assertEqual(two.users, {})
+            self.assertEqual(two.reset_at, at)
+
+
+class InboxAndDebtTests(unittest.TestCase):
+    def setUp(self):
+        self.dirs = [tempfile.mkdtemp() for _ in range(2)]
+
+    def tearDown(self):
+        for d in self.dirs:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_dismissed_messages_leave_the_inbox_for_good(self):
+        st = TStore(self.dirs[0])
+        st.messages["m1"] = {"id": "m1", "to": "ann", "from": "ben", "kind": "x", "carpool": "", "title": "t",
+                             "body": "b", "created": sz.now_ms(), "read": 1}
+        self.assertEqual(len(st.snapshot("ann")["inbox"]), 1)
+        st.dismiss_messages("ann", ["m1"])
+        self.assertEqual(st.snapshot("ann")["inbox"], [])
+        other = TStore(self.dirs[1])
+        other.merge_all({}, messages=[st.messages["m1"]])
+        self.assertEqual(other.snapshot("ann")["inbox"], [])
+
+    def test_debts_are_shared_with_the_other_person(self):
+        st = TStore(self.dirs[0])
+        d = st.debt_save("ann", {"with": "ben", "dir": "owed", "amount": "12.5", "note": "gas"})
+        self.assertEqual([x["id"] for x in st.snapshot("ben")["debts"]], [d["id"]])
+        self.assertEqual(st.snapshot("cat")["debts"], [])
+        paid = st.debt_save("ben", {"id": d["id"], "paid": sz.now_ms(), "amount": 999})
+        self.assertTrue(paid["paid"])
+        self.assertEqual(paid["amount"], 12.5)  # the other person can only mark it paid
+        with self.assertRaises(PermissionError):
+            st.debt_save("cat", {"id": d["id"], "paid": 0})
+        mine = st.debt_save("cat", {"name": "Landlord", "dir": "owe", "amount": 300})
+        self.assertEqual([x["id"] for x in st.snapshot("cat")["debts"]], [mine["id"]])
+        with self.assertRaises(ValueError):
+            st.debt_save("ann", {"with": "ben", "dir": "owe", "amount": 0})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

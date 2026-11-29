@@ -25,8 +25,8 @@ One person can use any number of devices. Each install generates a random device
 
 ## Day entries
 
-Keyed by the **work day** as `YYYY-MM-DD`. Times are minutes after midnight of that work day, in
-15-minute steps from 720 (12:00 PM) to 1560 (2:00 AM the next morning). A shift ending after
+Keyed by the **work day** as `YYYY-MM-DD`. Times are minutes after midnight of that work day, to the minute,
+from 300 (5:00 AM) to 1560 (2:00 AM the next morning). A shift ending after
 midnight still belongs to the day it started.
 
 ```json
@@ -114,6 +114,34 @@ Each create, answer and cancel makes inbox messages for the other people involve
 Devices notify about new unread messages. Android does it on sync; the web app gets a web push from
 the server with a "Mark as read" button. Confirm/deny is never on a notification, only in the app.
 Servers merge carpools (answers per person, newest wins) and messages (read = latest) during peer sync.
+
+## Owner and "reset all data"
+
+The first account made on an empty server is its **owner** (`"owner": true` in `/api/users`; the
+apps don't show it, they only enable the reset for that account). `GET /api/users` also says
+`"setup": true` while there are no accounts, and the apps then show the setup screen.
+`POST /api/users/create` on an empty server takes `resetPhrase` (default `IWantToDeleteAllData`):
+the case-sensitive phrase that confirms a reset. It isn't a secret.
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/api/admin/reset-phrase` | Owner only: `{"phrase"}` |
+| POST | `/api/admin/reset` | Owner only: `{"phrase"}`. Deletes everything (accounts, schedules, carpools, messages, debts, passwords, devices) on this server and tells `SZ_PEERS` at once. |
+| POST | `/api/peer/reset` | Server-to-server (`X-Peer-Key`): `{"resetAt"}` |
+
+Every snapshot carries `resetAt`. A server that sees a newer `resetAt` from a peer resets itself, and
+anything older than `resetAt` (from a peer that missed it, or a phone's offline edits) is ignored.
+Servers from before owners existed: `SZ_OWNER=<name or id>` or `--set-owner NAME`.
+
+## Inbox dismiss and debts
+
+`POST /api/inbox/dismiss` `{"ids": [...]}` removes messages from that person's inbox for good (the
+`dismissed` time spreads to the other servers).
+
+Debts: `state` includes `debts` the person is in. `POST /api/debts` `{"debt": {...}}` adds one (no
+`id`) or changes one: `{"id", "with": account id or "", "name": someone without an account,
+"dir": "owe" | "owed" (from the adder's side), "amount", "note", "paid": time or 0, "deleted": time or 0}`.
+Both people see a debt; the other person may only change `paid`. The most recent change wins.
 
 ## Web address prefix
 
