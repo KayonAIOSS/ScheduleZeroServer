@@ -12,6 +12,28 @@
   <meta name="apple-mobile-web-app-title" content="ScheduleZero">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <script>
+    // iPhone drawing the page at the wrong width ("Request Desktop Website" or Safari page zoom
+    // below 100%): everything comes out tiny. Scale back to the phone's real width.
+    (function () {
+      var ua = navigator.userAgent, touchMac = navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1;
+      if (!/iPhone|iPod/.test(ua) && !touchMac) return;
+      function fit() {
+        var sw = screen.width, sh = screen.height;
+        var landscape = window.matchMedia('(orientation: landscape)').matches;
+        var device = landscape ? Math.max(sw, sh) : Math.min(sw, sh);
+        if (Math.min(sw, sh) > 600) return; // an iPad: its own width is fine
+        var body = document.body;
+        if (!body) return;
+        body.style.zoom = '';
+        var ratio = window.innerWidth / device;
+        if (ratio > 1.15) body.style.zoom = ratio.toFixed(3);
+      }
+      document.addEventListener('DOMContentLoaded', fit);
+      window.addEventListener('resize', fit);
+      window.addEventListener('orientationchange', function () { setTimeout(fit, 300); });
+    })();
+  </script>
+  <script>
     // iPhone Home Screen app: white status-bar text is unreadable on light themes, so use the
     // default (dark text) style for them. iOS reads this as the app opens.
     try {
